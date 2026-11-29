@@ -571,7 +571,9 @@ class VoiceAndChatsTests(unittest.TestCase):
             self.assertIsNotNone(viewer._reply_block)
             started = viewer.reply_started
             self.assertIsNotNone(started)
-            desklet._request.outcome.emit("response", "Here is the **finished** reply.")
+            with patch.object(viewer, "setHtml", wraps=viewer.setHtml) as reload:
+                desklet._request.outcome.emit("response", "Here is the **finished** reply.")
+                reload.assert_not_called()
             self.assertEqual(viewer.reply_started, started)
             self.assertEqual(scrollbar.value(), focused_at)
             self.assertIn("Here is the finished reply.", viewer.toPlainText())
@@ -624,7 +626,9 @@ class VoiceAndChatsTests(unittest.TestCase):
         self.assertLess(card_width, expanded_width)
         window.sidebar_toggle.click()
         window._sidebar_animation.setCurrentTime(125)
-        self.assertTrue(window.workspace.backdrop_paused)
+        glow_time = window.workspace._glow_time
+        QTest.qWait(32)
+        self.assertGreater(window.workspace._glow_time, glow_time)
         self.assertTrue(window.sidebar.isVisible())
         self.assertGreater(window._sidebar_pane.width(), 0)
         self.assertLess(window._sidebar_pane.width(), expanded_width)
@@ -633,7 +637,6 @@ class VoiceAndChatsTests(unittest.TestCase):
         window.sidebar_toggle.click()
         window._sidebar_animation.setCurrentTime(window._sidebar_animation.duration())
         self.assertEqual(window._sidebar_pane.width(), expanded_width)
-        self.assertFalse(window.workspace.backdrop_paused)
         window.sidebar_toggle.click()
         window._sidebar_animation.setCurrentTime(window._sidebar_animation.duration())
         self.assertFalse(window.sidebar.isVisible())

@@ -334,7 +334,7 @@ class SetupDialog(QDialog):
         row.addWidget(remove)
         return field, remove, row
 
-    def __init__(self, parent=None, *, show_desklet=None, voice=None):
+    def __init__(self, parent=None, *, show_desklet=None, voice=None, updates=None):
         super().__init__(parent)
         self.setWindowTitle("liNi Settings" if IS_WINDOWS else "Set up liNi")
         if IS_WINDOWS:
@@ -658,7 +658,7 @@ class SetupDialog(QDialog):
                 "Without a Groq key, liNi filters the list locally.",
             ))
 
-        voice_sections = ()
+        windows_sections = ()
         if IS_WINDOWS:
             self.custom_instructions = QPlainTextEdit(current["customInstructions"])
             self.custom_instructions.setObjectName("StudioInstructions")
@@ -680,14 +680,17 @@ class SetupDialog(QDialog):
                 "Your provider receives your instructions and the PC's local time. "
                 "For weather questions, optional coordinates let liNi look up current conditions.",
             ))
-            voice_sections = (("Voice", "Hold a shortcut to speak. Release it to send.", self._voice_cards(current, voice)),)
+            windows_sections = (
+                ("Voice", "Hold a shortcut to speak. Release it to send.", self._voice_cards(current, voice)),
+                ("Updates", "Check GitHub for new Windows releases.", self._update_cards(updates)),
+            )
         self._build_studio(
             (
                 ("General", "Set your profile, preferred model provider, and conversation memory.", general_cards),
                 ("Providers", "Manage model connections. Leave any saved key field blank to keep it.", provider_cards),
                 ("Appearance", "Tune your desklet and chat colors.", appearance_cards),
                 ("System", "Manage startup, Windows tools, skills, and file search.", system_cards),
-                *voice_sections,
+                *windows_sections,
             ),
             show_desklet,
         )
@@ -699,6 +702,33 @@ class SetupDialog(QDialog):
         super().showEvent(event)
         if IS_WINDOWS:
             use_dark_title_bar(int(self.winId()))
+
+    def _update_cards(self, updates):
+        from step_desklet.core.version import APP_VERSION
+        from step_desklet.win11.updates import UpdateService
+
+        self._updates = updates if updates is not None else UpdateService(self)
+        if updates is None:
+            self.finished.connect(self._updates.close)
+        version = APP_VERSION.removesuffix(".0")
+        self.update_status = self._muted("")
+        self.update_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.update_status.setAccessibleName("Update status")
+        self.update_recheck = QPushButton("Recheck")
+        self.update_recheck.setToolTip("Check now and download an available update")
+        self.update_recheck.clicked.connect(lambda: self._updates.check(download_for=self))
+        row = QHBoxLayout()
+        row.addWidget(self.update_status, 1)
+        row.addWidget(self.update_recheck)
+        form = self._studio_form()
+        form.addRow(row)
+        self._updates.changed.connect(self._refresh_update_status)
+        self._refresh_update_status()
+        return [self._studio_card(f"Installed version {version}", form)]
+
+    def _refresh_update_status(self):
+        self.update_status.setText(self._updates.status)
+        self.update_recheck.setEnabled(not self._updates.busy)
 
     def _voice_cards(self, current, voice):
         from PyQt6.QtGui import QKeySequence

@@ -1,18 +1,7 @@
-# liNi 4.0 for Windows
+# liNi 4.2 for Windows
 
-## Chats
+- **Updates.** liNi checks GitHub at startup. A download icon appears beside the desklet name when a newer Windows release is available. Use **Setup → Updates → Recheck** to check immediately.
+- **Installer confirmation.** liNi verifies the installer against GitHub's SHA-256 digest and asks before opening it.
+- **Chat transitions.** The composer eases into position, streamed replies update in place, and the glow stays in motion as you scroll or toggle the sidebar.
 
-- Replies stream as model tokens arrive. The background glow eases in and fades out after the last token is displayed.
-- The centered new-chat composer animates into place when you send the first message. The floating conversation sidebar opens and closes with an animation.
-- Conversation scrolling is smoother. Edit and copy actions appear near the message on hover or keyboard focus.
-- The selected model suggests a title after the first reply. If title generation fails, a title is taken from the opening message.
-
-## Desklet
-
-- Spoken replies stay visible until voice playback finishes. The reset button stops playback.
-
-## Install or upgrade
-
-Quit liNi from the tray and run `liNi-Setup-Windows-x64.exe` on Windows 11 x64. The installer uses 64-bit Python 3.11 or newer. Existing settings, chats, and downloaded voice models carry forward.
-
-See the [Windows setup guide](README.md) and the [installer checksum](downloads/SHA256SUMS.txt).
+Download `liNi-Setup-Windows-x64.exe` for Windows 11 x64. Close liNi from the tray before upgrading manually. The installer is unsigned.

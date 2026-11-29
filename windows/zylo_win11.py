@@ -15,6 +15,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from step_desklet.win11.branding import set_zylo_app_user_model_id, zylo_app_icon
+from step_desklet.core.version import APP_VERSION
 from step_desklet.win11.dwm import (
     acquire_single_instance_mutex,
     close_win32_handle,
@@ -60,6 +61,7 @@ def main() -> int:
     QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName("liNi")
+    app.setApplicationVersion(APP_VERSION)
     app.setApplicationDisplayName("liNi Desktop Assistant")
     app.setOrganizationName("ZYLO")
     app.setWindowIcon(zylo_app_icon())

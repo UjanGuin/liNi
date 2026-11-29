@@ -126,8 +126,8 @@ TRANSCRIPT_STYLE = """
     .thinking-dots i:nth-child(3) { background: var(--accent-2); animation-delay: -.36s; }
     @keyframes thinking-pulse { 0%, 100% { opacity: .45; transform: translateY(0); }
         50% { opacity: 1; transform: translateY(-2px); } }
-    .reply-enter { animation: reply-in .32s cubic-bezier(.22, .75, .36, 1) both; }
-    .prompt-enter { animation: reply-in .30s cubic-bezier(.22, .75, .36, 1) both; }
+    .reply-enter { animation: reply-in .28s cubic-bezier(.22, .75, .36, 1) both; }
+    .prompt-enter { animation: reply-in .36s cubic-bezier(.37, 0, .63, 1) both; }
     @keyframes reply-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
     .reduce-motion .thinking-dots i, .reduce-motion .reply-enter, .reduce-motion .prompt-enter { animation: none; }
     @media (prefers-reduced-motion: reduce) { .thinking-dots i, .reply-enter, .prompt-enter { animation: none; } }

@@ -18,6 +18,7 @@ from step_desklet.core.skills import ensure_skills_directory
 from step_desklet.core.chats import ChatStore
 from step_desklet.win11.desklet import ZyloDeskletWindow
 from step_desklet.win11.focus_monitor import DesktopFocusMonitor
+from step_desklet.win11.updates import UpdateService
 
 
 def create_zylo_tray_icon(settings: dict | None = None) -> QIcon:
@@ -69,6 +70,9 @@ class ZyloWin11Controller:
 
         self.desklet = ZyloDeskletWindow()
         self.desklet.chat_store = ChatStore()
+        self.updates = UpdateService(self.app)
+        self.updates.changed.connect(self._sync_update_icon)
+        self.desklet.update_btn.clicked.connect(lambda: self.updates.download(self.desklet))
         from step_desklet.win11.voice import VoiceController
 
         self.voice = VoiceController(app, self.desklet.submit_text, self.open_setup, lambda: self.desklet._busy)
@@ -238,12 +242,22 @@ class ZyloWin11Controller:
         if self._is_shutting_down:
             return
         if self._settings_window is None:
-            window = SetupDialog(show_desklet=self.preview_desklet, voice=self.voice)
+            window = SetupDialog(show_desklet=self.preview_desklet, voice=self.voice, updates=self.updates)
             window.finished.connect(self._settings_finished)
             self._settings_window = window
         self._settings_window.showNormal()
         self._settings_window.raise_()
         self._settings_window.activateWindow()
+
+    def _sync_update_icon(self) -> None:
+        release = self.updates.available
+        button = self.desklet.update_btn
+        button.setVisible(release is not None)
+        button.setEnabled(not self.updates.busy)
+        if release is not None:
+            label = f"Download liNi {release.label} update"
+            button.setToolTip(self.updates.status if self.updates.busy else label)
+            button.setAccessibleName(label)
 
     def _settings_finished(self, result: int) -> None:
         window = self._settings_window
@@ -285,6 +299,7 @@ class ZyloWin11Controller:
             set_windows_startup(True)
         self.desklet.show()
         self.focus_monitor.start()
+        self.updates.check()
         if needs_first_run:
             self.open_setup()
         if open_chats:
@@ -295,6 +310,7 @@ class ZyloWin11Controller:
         if self._is_shutting_down:
             return
         self._is_shutting_down = True
+        self.updates.close()
         self._local_date_timer.stop()
         refresh_local_date()
         self.focus_monitor.stop()

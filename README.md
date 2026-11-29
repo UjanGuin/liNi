@@ -13,10 +13,10 @@ liNi is a desktop assistant by Ujan Guin. The Windows 11 app brings AI chat, voi
 
 ## Windows 11 x64
 
-- [Download the liNi 4.0 installer](https://raw.githubusercontent.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/main/windows/downloads/liNi-Setup-Windows-x64.exe)
-- [liNi 4.0 on GitHub Releases](https://github.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/releases/tag/windows-v4.0)
+- [Download the liNi 4.2 installer](https://raw.githubusercontent.com/UjanGuin/liNi/main/windows/downloads/liNi-Setup-Windows-x64.exe)
+- [liNi 4.2 on GitHub Releases](https://github.com/UjanGuin/liNi/releases/tag/windows-v4.2)
 - [Windows setup and build guide](windows/README.md)
-- [Windows 4.0 release notes](windows/RELEASE-NOTES.md)
+- [Windows 4.2 release notes](windows/RELEASE-NOTES.md)
 - [Installer SHA-256 checksum](windows/downloads/SHA256SUMS.txt)
 
 On Windows, liNi supports NVIDIA NIM, Groq, LM Studio, and FreeLLMAPI. Use local conversation memory, push-to-talk voice, and a history of past chats. Trusted skills help find and open apps and files, check Git, and control volume. liNi Chats streams replies as they arrive, with a floating conversation sidebar and animated transitions. Appearance settings include dynamic gradients and the Editor's Choice preset.
@@ -72,7 +72,7 @@ On Windows, liNi supports NVIDIA NIM, Groq, LM Studio, and FreeLLMAPI. Use local
 
 ### Fedora RPM package
 
-Download the [Fedora 45 RPM](https://raw.githubusercontent.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/main/packages/1.0.0/zylo-desktop-assistant-1.0.0-1.fc45.noarch.rpm) or browse the [GitHub release notes](https://github.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/releases/tag/v1.0.0), then install it with Fedora's package manager:
+Download the [Fedora 45 RPM](https://raw.githubusercontent.com/UjanGuin/liNi/main/packages/1.0.0/zylo-desktop-assistant-1.0.0-1.fc45.noarch.rpm) or browse the [GitHub release notes](https://github.com/UjanGuin/liNi/releases/tag/v1.0.0), then install it with Fedora's package manager:
 
 ```bash
 sudo dnf install ./zylo-desktop-assistant-1.0.0-1.fc45.noarch.rpm
@@ -84,10 +84,10 @@ Open **ZYLO Desktop Assistant** from the Applications grid. The RPM installs the
 
 The published package folder also includes a Fedora noarch source RPM (`.src.rpm`), a portable source archive (`.tar.gz`), and `SHA256SUMS` for download verification:
 
-- [Fedora 45 binary RPM](https://raw.githubusercontent.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/main/packages/1.0.0/zylo-desktop-assistant-1.0.0-1.fc45.noarch.rpm)
-- [Fedora source RPM](https://raw.githubusercontent.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/main/packages/1.0.0/zylo-desktop-assistant-1.0.0-1.fc45.src.rpm)
-- [Portable source archive](https://raw.githubusercontent.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/main/packages/1.0.0/zylo-desktop-assistant-1.0.0.tar.gz)
-- [SHA-256 checksums](https://raw.githubusercontent.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/main/packages/1.0.0/SHA256SUMS)
+- [Fedora 45 binary RPM](https://raw.githubusercontent.com/UjanGuin/liNi/main/packages/1.0.0/zylo-desktop-assistant-1.0.0-1.fc45.noarch.rpm)
+- [Fedora source RPM](https://raw.githubusercontent.com/UjanGuin/liNi/main/packages/1.0.0/zylo-desktop-assistant-1.0.0-1.fc45.src.rpm)
+- [Portable source archive](https://raw.githubusercontent.com/UjanGuin/liNi/main/packages/1.0.0/zylo-desktop-assistant-1.0.0.tar.gz)
+- [SHA-256 checksums](https://raw.githubusercontent.com/UjanGuin/liNi/main/packages/1.0.0/SHA256SUMS)
 
 Download the source archive, extract it, and run:
 

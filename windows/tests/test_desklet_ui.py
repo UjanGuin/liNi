@@ -33,6 +33,48 @@ class DeskletUiTests(unittest.TestCase):
         actual = self.desklet.card.height() - self.desklet.input_shell.geometry().bottom() - 1
         self.assertEqual(actual, expected)
 
+    def test_update_icon_and_setup_share_the_startup_check(self):
+        from step_desklet.win11.updates import Release
+
+        pending = []
+        service = self.controller.updates
+        button = self.desklet.update_btn
+        self.assertTrue(button.isHidden())
+        with (
+            patch.object(service, "_get", side_effect=lambda url, read, finish: pending.append((read, finish))),
+            patch("step_desklet.win11.tray_app.set_windows_startup"),
+            patch.object(self.controller.focus_monitor, "start"),
+        ):
+            self.controller.start(force_setup=True)
+            self.assertEqual(len(pending), 1)
+            read, finish = pending.pop()
+            read(b"[]")
+            finish(True)
+        self.assertTrue(button.isHidden())
+        dialog = self.controller._settings_window
+        self.assertIn("Updates", dialog._section_indices)
+        self.assertIn("up to date", dialog.update_status.text())
+        with patch.object(service, "check") as recheck:
+            dialog.update_recheck.click()
+            recheck.assert_called_once_with(download_for=dialog)
+
+        self.app.processEvents()
+        before = (self.desklet.size(), self.desklet.title_label.geometry(), self.desklet.input_shell.geometry())
+        service.available = Release((99, 2, 0), "https://github.com", 10, "a" * 64)
+        service.changed.emit()
+        self.app.processEvents()
+        self.assertTrue(button.isVisible())
+        self.assertGreater(button.x(), self.desklet.title_label.geometry().right())
+        self.assertEqual(
+            (self.desklet.size(), self.desklet.title_label.geometry(), self.desklet.input_shell.geometry()), before,
+        )
+        with patch.object(service, "download") as download:
+            button.click()
+            download.assert_called_once_with(self.desklet)
+        service.available = None
+        service.changed.emit()
+        self.assertTrue(button.isHidden())
+
     def test_verified_groq_key_starts_background_app_list_and_save_closes_immediately(self):
         from PyQt6.QtTest import QTest
         from PyQt6.QtWidgets import QDialog
@@ -111,7 +153,7 @@ class DeskletUiTests(unittest.TestCase):
         self.assertFalse(dialog.windowIcon().isNull())
         self.assertEqual(dialog.windowTitle(), "liNi Settings")
         navigation = {button.text(): button for button in dialog.findChildren(QPushButton, "StudioNav")}
-        self.assertEqual(list(navigation), ["General", "Providers", "Appearance", "System", "Voice"])
+        self.assertEqual(list(navigation), ["General", "Providers", "Appearance", "System", "Voice", "Updates"])
         navigation["Appearance"].click()
         self.assertTrue(dialog.color_wheel.isVisible())
         dialog.gradient_preset_combo.setCurrentIndex(dialog.gradient_preset_combo.findData("Editor's Choice"))

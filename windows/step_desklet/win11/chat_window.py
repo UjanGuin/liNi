@@ -170,6 +170,7 @@ class ChatTranscript(QTextBrowser):
         self._action_rows = []
         self.viewport().setMouseTracking(True)
         self._thinking_block = self._reply_block = None
+        self.follows_scroll_end = False
         self._scroll = QVariantAnimation(self, duration=220, easingCurve=QEasingCurve(QEasingCurve.Type.OutCubic))
         self._scroll.valueChanged.connect(self.verticalScrollBar().setValue)
 
@@ -216,13 +217,17 @@ class ChatTranscript(QTextBrowser):
             f'<body style="color:#eef0f7">{markup}</body>'
         )
         cursor.endEditBlock()
+        self._action_rows = [
+            block for block in self._action_rows
+            if block.isValid() and block.position() < self._reply_block.position()
+        ]
         if finished:
             self._index_blocks(self._reply_block.next())
         self._pad_for_latest()
         return True
 
     def wheelEvent(self, event):
-        self.workspace.note_scroll()
+        self.follows_scroll_end = False
         bar = self.verticalScrollBar()
         angle = event.angleDelta().y()
         if not self.workspace.motion_enabled or not angle or event.pixelDelta().y() or event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -239,10 +244,10 @@ class ChatTranscript(QTextBrowser):
         return self._scroll.state() == QVariantAnimation.State.Running
 
     def keyPressEvent(self, event):
-        self._scroll.stop()
         if event.key() in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown, Qt.Key.Key_Up, Qt.Key.Key_Down,
                            Qt.Key.Key_Home, Qt.Key.Key_End):
-            self.workspace.note_scroll()
+            self.follows_scroll_end = False
+            self._scroll.stop()
         super().keyPressEvent(event)
 
     def scrollContentsBy(self, dx, dy):
@@ -281,9 +286,10 @@ class ChatTranscript(QTextBrowser):
     def scroll_to_latest(self):
         self._animate_scroll(self._latest_top())
 
-    def _animate_scroll(self, target):
+    def _animate_scroll(self, target, *, follow_end=False):
         bar = self.verticalScrollBar()
         top = max(bar.minimum(), min(bar.maximum(), target))
+        self.follows_scroll_end = follow_end
         if self.is_scrolling and self._scroll.endValue() == top:
             return
         self._scroll.stop()
@@ -409,7 +415,9 @@ class ChatTranscript(QTextBrowser):
                     ))
             if self._reply_block and self.reply_started is not None:
                 top = max(0, layout.blockBoundingRect(self._reply_block).top() - offset_y)
-                rect = QRectF(0, top, self.viewport().width(), max(0, self.viewport().height() - top))
+                last = layout.blockBoundingRect(self.document().lastBlock()).bottom() - offset_y
+                bottom = min(self.viewport().height(), last + 4)
+                rect = QRectF(0, top, self.viewport().width(), max(0, bottom - top))
                 self._paint_reveal(painter, rect, self.reply_started, REPLY_REVEAL_MS)
 
 class ChatComposer(QPlainTextEdit):
@@ -499,6 +507,7 @@ class ChatsWindow(QMainWindow):
         self._page_started = False
         self._page_ready = False
         self._pending_markup = ""
+        self._native_reply = None
         self._web_revision = 0
         self._web_view = None
         self._web_timer = QTimer(self)
@@ -549,7 +558,7 @@ class ChatsWindow(QMainWindow):
         self._send_ghosts = None
         self._send_animation = QVariantAnimation(
             self, startValue=0.0, endValue=1.0, duration=SEND_TRANSITION_MS,
-            easingCurve=QEasingCurve(QEasingCurve.Type.OutCubic),
+            easingCurve=QEasingCurve(QEasingCurve.Type.InOutSine),
         )
         self._send_animation.valueChanged.connect(self._move_sent_composer)
         self._send_animation.finished.connect(self._finish_send_animation)
@@ -649,8 +658,6 @@ class ChatsWindow(QMainWindow):
         if not self.workspace.motion_enabled or not self.isVisible():
             self._finish_sidebar_slide()
             return
-        # Reuse the dithered image through the slide to leave time for layout.
-        self.workspace.backdrop_paused = True
         pane.slide_width = self._sidebar_width
         pane.setFixedWidth(current)
         pane.show()
@@ -662,7 +669,6 @@ class ChatsWindow(QMainWindow):
         self._sidebar_animation.start()
 
     def _finish_sidebar_slide(self):
-        self.workspace.backdrop_paused = False
         pane = self._sidebar_pane
         expanded = self.sidebar_toggle.isChecked()
         pane.slide_width = None
@@ -693,7 +699,6 @@ class ChatsWindow(QMainWindow):
     def _start_web_view(self):
         view = QWebEngineView(self._transcript_stack)
         page = TranscriptPage(view)
-        page.scrollPositionChanged.connect(lambda _: self.workspace.note_scroll())
         page.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
         page.setBackgroundColor(QColor(Qt.GlobalColor.transparent))
         page.action.connect(self._link)
@@ -1073,7 +1078,7 @@ class ChatsWindow(QMainWindow):
             self._token_timer.stop()
             if self._draining_tokens:
                 self._reset_stream()
-        self._render(stream_update=True)
+        self._render()
 
     def _finished(self, *_):
         candidate, self._title_candidate = self._title_candidate, None
@@ -1230,7 +1235,7 @@ class ChatsWindow(QMainWindow):
             parts.append("</section>")
         return "".join(parts)
 
-    def _render(self, *, stream_update=False):
+    def _render(self):
         if not self.isVisible():
             return
         active = self._chat_id
@@ -1244,6 +1249,7 @@ class ChatsWindow(QMainWindow):
                 self._reset_stream()
         self.workspace.set_busy(self._current_turn_pending() or self._draining_tokens)
         if active is None:
+            self._native_reply = None
             self._pending_markup = ""
             if self._page_ready:
                 self._web_timer.stop()
@@ -1275,12 +1281,19 @@ class ChatsWindow(QMainWindow):
         self._bubble_ink = "#ffffff" if luminance < 0.179 else "#000000"
         scrollbar = self.viewer.verticalScrollBar()
         old_position = scrollbar.value()
-        follow = changed_chat or old_position >= scrollbar.maximum() - 32
+        follow = changed_chat or self.viewer.follows_scroll_end or old_position >= scrollbar.maximum() - 32
         self.viewer.live_turn = self._live_message is not None
         self.viewer.reply_started = self._reply_started
         updated_tail = False
-        if stream_update and not changed_chat and not new_turn and self.viewer._reply_block is not None:
-            if pending and self._partial:
+        native_reply = None
+        if self._live_message is not None and (self._partial or finished):
+            prior = messages[:-1] if finished else messages
+            context = (active, self._live_message, last["provider"], tuple(row["id"] for row in prior))
+            native_reply = (context, last["text"] if finished else self._partial, finished)
+        if native_reply is not None and self._native_reply is not None and native_reply[0] == self._native_reply[0]:
+            if native_reply == self._native_reply:
+                updated_tail = True
+            elif pending and self._partial:
                 updated_tail = self.viewer.update_reply_tail(
                     f'<div class="reply-text">{markdown_html(self._partial)}</div>', finished=False,
                 )
@@ -1295,11 +1308,16 @@ class ChatsWindow(QMainWindow):
                 f'<html><head><style>{FALLBACK_TRANSCRIPT_STYLE}</style></head>'
                 f'<body style="color:#eef0f7">{markup}</body></html>'
             )
+        self._native_reply = native_reply
+        if changed_chat:
+            self.viewer._scroll.stop()
+            self.viewer.follows_scroll_end = False
         scrollbar.setValue(scrollbar.maximum() if follow and not self.viewer.live_turn else old_position)
         if new_turn:
             self.viewer.scroll_to_latest()
-        elif self._partial and follow and not self.viewer.is_scrolling:
-            self.viewer._animate_scroll(scrollbar.maximum())
+        elif self.viewer.live_turn and follow and (self._partial or finished):
+            if not self.viewer.is_scrolling or self.viewer.follows_scroll_end:
+                self.viewer._animate_scroll(scrollbar.maximum(), follow_end=True)
 
         has_equations = self.has_math and (any(
             not match[0].startswith(chr(96))

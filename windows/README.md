@@ -1,6 +1,10 @@
 # liNi for Windows
 
-[Download liNi 4.0](https://raw.githubusercontent.com/UjanGuin/ZYLO-SYSTEM-COMMAND-DESKLET/main/windows/downloads/liNi-Setup-Windows-x64.exe) · [Release notes](RELEASE-NOTES.md)
+[Download liNi 4.2](https://raw.githubusercontent.com/UjanGuin/liNi/main/windows/downloads/liNi-Setup-Windows-x64.exe) · [Release notes](RELEASE-NOTES.md)
+
+## Updates
+
+liNi checks GitHub when it starts. Click the update icon beside the desklet name or choose **Setup → Updates → Recheck**. liNi verifies the installer and asks before opening it.
 
 ## Install or upgrade
 

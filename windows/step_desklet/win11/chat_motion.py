@@ -1,7 +1,7 @@
 """The themed backdrop and motion shared by the Chats transcript views."""
 
 from functools import lru_cache
-from math import ceil, cos, pi, sin, tau
+from math import ceil, cos, pi, sin, sqrt, tau
 from random import Random
 from time import monotonic
 
@@ -10,8 +10,10 @@ from PyQt6.QtGui import QBrush, QColor, QImage, QPainter, QRadialGradient
 from PyQt6.QtWidgets import QStyle, QWidget
 
 
-REPLY_REVEAL_MS = 320
-SEND_TRANSITION_MS = 300
+REPLY_REVEAL_MS = 280
+SEND_TRANSITION_MS = 360
+BACKDROP_FRAME_SECONDS = 1 / 30
+BACKDROP_MAX_PIXELS = 1280 * 800
 
 
 @lru_cache(maxsize=1)
@@ -54,7 +56,7 @@ def _render_backdrop(size, colors, time, intensity):
             painter.fillRect(QRectF(0, 0, 1, 1), gradient)
 
     scaled = glow.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    # Apply stationary dither in device pixels before rounding to RGB32.
+    # Dither at the render resolution before rounding to RGB32.
     with QPainter(scaled) as painter:
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
         painter.fillRect(scaled.rect(), _dither_brush())
@@ -90,23 +92,23 @@ class ChatWorkspace(QWidget):
         self.motion_enabled = self.style().styleHint(QStyle.StyleHint.SH_Widget_Animation_Duration) > 0
         self.time = 0.0
         self._glow_time = 0.0
-        self.backdrop_paused = False
-        self._scroll_until = 0.0
         self.busy = False
         self.intensity = 0.0
         self._fade_progress = 0.0
         self._last_frame = monotonic()
+        self._next_backdrop_frame = 0.0
         self._backdrop = QImage()
         self._backdrop_revision = 0
         self._render_pending = False
         self._backdrop_ready.connect(self._accept_backdrop, Qt.ConnectionType.QueuedConnection)
-        self._timer = QTimer(self, interval=17, timerType=Qt.TimerType.PreciseTimer)
+        self._timer = QTimer(self, interval=16, timerType=Qt.TimerType.PreciseTimer)
         self._timer.timeout.connect(self._animate)
 
     def set_running(self, running):
         if running and self.motion_enabled:
             if not self._timer.isActive():
                 self._last_frame = monotonic()
+                self._next_backdrop_frame = self._last_frame
                 self._timer.start()
         else:
             self._timer.stop()
@@ -123,25 +125,24 @@ class ChatWorkspace(QWidget):
             self._fade_progress = self.intensity = float(busy)
             self._invalidate_backdrop()
 
-    def note_scroll(self):
-        self._scroll_until = monotonic() + 0.28
-
     def _animate(self):
         now = monotonic()
         elapsed = min(now - self._last_frame, 0.1)
         self._last_frame = now
         self.time += elapsed
         self.frame_changed.emit()
-        if self.backdrop_paused or now < self._scroll_until:
-            return
         self._glow_time += elapsed
         if self.busy:
-            self._fade_progress = min(1.0, self._fade_progress + elapsed / 0.48)
+            self._fade_progress = min(1.0, self._fade_progress + elapsed / 0.55)
         else:
-            self._fade_progress = max(0.0, self._fade_progress - elapsed / 0.60)
+            self._fade_progress = max(0.0, self._fade_progress - elapsed / 0.75)
         progress = self._fade_progress
         self.intensity = progress * progress * (3 - 2 * progress)
-        if not self._render_pending and not self._backdrop.isNull():
+        if now >= self._next_backdrop_frame and not self._render_pending and not self._backdrop.isNull():
+            # Leave time for input and text layout even on high-DPI displays.
+            self._next_backdrop_frame += BACKDROP_FRAME_SECONDS
+            if self._next_backdrop_frame <= now:
+                self._next_backdrop_frame = now + BACKDROP_FRAME_SECONDS
             self._render_pending = True
             QThreadPool.globalInstance().start(BackdropRender(
                 self._backdrop_ready, self._backdrop_revision, self._backdrop.size(),
@@ -150,8 +151,7 @@ class ChatWorkspace(QWidget):
 
     def _accept_backdrop(self, revision, image):
         self._render_pending = False
-        if (revision != self._backdrop_revision or not self._timer.isActive()
-                or self.backdrop_paused or monotonic() < self._scroll_until):
+        if revision != self._backdrop_revision or not self._timer.isActive():
             return
         self._backdrop = image
         self.update()
@@ -164,17 +164,22 @@ class ChatWorkspace(QWidget):
 
     def paint_background(self, painter, origin=QPointF()):
         ratio = self.devicePixelRatioF()
-        size = QSize(ceil(self.width() * ratio), ceil(self.height() * ratio))
-        if size.isEmpty():
+        width, height = ceil(self.width() * ratio), ceil(self.height() * ratio)
+        if width <= 0 or height <= 0:
             return
+        scale = min(1.0, sqrt(BACKDROP_MAX_PIXELS / (width * height)))
+        size = QSize(max(1, round(width * scale)), max(1, round(height * scale)))
         if self._backdrop.size() != size:
             self._backdrop_revision += 1
             self._backdrop = _render_backdrop(size, self.colors, self._glow_time, self.intensity)
-        self._backdrop.setDevicePixelRatio(ratio)
         transform = painter.deviceTransform()
         device_origin = transform.map(origin)
         aligned_origin = transform.inverted()[0].map(QPointF(round(device_origin.x()), round(device_origin.y())))
-        painter.drawImage(aligned_origin, self._backdrop)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        target = QRectF(aligned_origin.x(), aligned_origin.y(), width / ratio, height / ratio)
+        painter.drawImage(target, self._backdrop)
+        painter.restore()
 
     def paintEvent(self, event):
         with QPainter(self) as painter:
