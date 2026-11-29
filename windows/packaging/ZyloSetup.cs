@@ -5,21 +5,28 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("liNi Desktop Assistant Setup")]
 [assembly: AssemblyProduct("liNi Desktop Assistant")]
-[assembly: AssemblyVersion("4.2.0.0")]
-[assembly: AssemblyFileVersion("4.2.0.0")]
+[assembly: AssemblyVersion("4.4.0.0")]
+[assembly: AssemblyFileVersion("4.4.0.0")]
 
 internal sealed class ZyloSetup : Form
 {
     private const string AppUserModelId = "ZYLO.DesktopAssistant";
+    private const int FirstSupportedPythonMinor = 11;
+    private const int LastSupportedPythonMinor = 15;
+    private const string PythonSite = "https://www.python.org";
     private readonly Button install = new Button { Text = "Install", Width = 100, Height = 32 };
     private readonly CheckBox launch = new CheckBox { Text = "Open liNi after installation", Checked = true, AutoSize = true };
     private readonly TextBox output = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Dock = DockStyle.Fill };
@@ -46,7 +53,7 @@ internal sealed class ZyloSetup : Form
 
     private ZyloSetup()
     {
-        Text = "liNi 4.2 Setup";
+        Text = "liNi 4.4 Setup";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(520, 390);
@@ -58,9 +65,9 @@ internal sealed class ZyloSetup : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(new Label { Text = "Install liNi 4.2 · Voice and Chats", AutoSize = true, Font = new Font("Segoe UI", 17, FontStyle.Bold) }, 0, 0);
+        layout.Controls.Add(new Label { Text = "Install liNi 4.4 � Voice and Chats", AutoSize = true, Font = new Font("Segoe UI", 17, FontStyle.Bold) }, 0, 0);
         layout.Controls.Add(new Label {
-            Text = "Adds liNi Chats to Windows Search and Voice to Settings. Quit the running desklet from its tray icon before installing.",
+            Text = "Adds liNi Chats to Windows Search and Voice to Settings.",
             AutoSize = true, MaximumSize = new Size(510, 0), Margin = new Padding(3, 8, 3, 12)
         }, 0, 1);
         layout.Controls.Add(output, 0, 2);
@@ -107,7 +114,7 @@ internal sealed class ZyloSetup : Form
         {
             CreateShortcut(appPath, Environment.GetFolderPath(Environment.SpecialFolder.Programs));
             CreateShortcut(appPath, Environment.GetFolderPath(Environment.SpecialFolder.Programs), true);
-            status.Text = "liNi 4.2 installed. Search Windows for liNi Chats.";
+            status.Text = "liNi 4.4 installed. Search Windows for liNi Chats.";
         }
         catch (Exception ex)
         {
@@ -141,7 +148,7 @@ internal sealed class ZyloSetup : Form
                     throw new InvalidOperationException("Quit liNi from its notification area icon and click Retry.");
                 }
                 log("Checking for 64-bit Python...");
-                string python = FindPython();
+                string python = FindPython() ?? InstallPython(log);
                 log("Using " + python);
                 string basePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ZYLO");
                 string appPath = UnpackRelease(basePath);
@@ -284,6 +291,8 @@ internal sealed class ZyloSetup : Form
     {
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var folders = new List<string>((Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'));
+        AddRegisteredPythonFolders(folders, Registry.CurrentUser);
+        AddRegisteredPythonFolders(folders, Registry.LocalMachine);
         var common = new[] {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Python"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local", "Programs", "Python"),
@@ -301,17 +310,136 @@ internal sealed class ZyloSetup : Form
             if (!Path.IsPathRooted(folder) || folder.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0)
                 continue;
             string candidate = Path.Combine(folder, "python.exe");
-            if (!candidates.Add(candidate) || !File.Exists(candidate) || !File.Exists(Path.Combine(folder, "pythonw.exe")))
-                continue;
+            if (candidates.Add(candidate) && IsCompatiblePython(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private static void AddRegisteredPythonFolders(List<string> folders, RegistryKey hive)
+    {
+        try
+        {
+            using (var core = hive.OpenSubKey(@"Software\Python\PythonCore"))
+            {
+                if (core == null) return;
+                foreach (string tag in core.GetSubKeyNames())
+                {
+                    using (var installPath = core.OpenSubKey(tag + @"\InstallPath"))
+                    {
+                        string folder = installPath == null ? null : installPath.GetValue("") as string;
+                        if (!String.IsNullOrWhiteSpace(folder)) folders.Add(folder);
+                    }
+                }
+            }
+        }
+        catch (System.Security.SecurityException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static bool IsCompatiblePython(string executable)
+    {
+        if (!File.Exists(executable) || !File.Exists(Path.Combine(Path.GetDirectoryName(executable), "pythonw.exe")))
+            return false;
+        string probe = "import ensurepip, sys, sysconfig, venv; sys.exit(not (" +
+            "sys.implementation.name == 'cpython' and sys.version_info.major == 3 and " +
+            FirstSupportedPythonMinor + " <= sys.version_info.minor <= " + LastSupportedPythonMinor +
+            " and sys.version_info.releaselevel == 'final' and sysconfig.get_platform() == 'win-amd64'" +
+            " and not sysconfig.get_config_var('Py_GIL_DISABLED')))";
+        try
+        {
+            return Run(executable, "-I -c " + Quote(probe), Environment.SystemDirectory, null) == 0;
+        }
+        catch (Win32Exception) { return false; }
+    }
+
+    private static Version SelectPythonRelease(string index)
+    {
+        Version latest = null;
+        foreach (Match match in Regex.Matches(index,
+            @"href\s*=\s*[""'](?:https://www\.python\.org)?/ftp/python/(3\.\d{1,2}\.\d{1,3})/python-\1-amd64\.exe[""']"))
+        {
+            var version = new Version(match.Groups[1].Value);
+            if (version.Minor >= FirstSupportedPythonMinor && version.Minor <= LastSupportedPythonMinor &&
+                (latest == null || version > latest))
+                latest = version;
+        }
+        return latest;
+    }
+
+    private static HttpWebResponse OpenPythonDownload(string path)
+    {
+        var request = (HttpWebRequest)WebRequest.Create(PythonSite + path);
+        request.AllowAutoRedirect = false;
+        request.Timeout = 30000;
+        request.ReadWriteTimeout = 30000;
+        var response = (HttpWebResponse)request.GetResponse();
+        if (response.StatusCode == HttpStatusCode.OK) return response;
+        response.Dispose();
+        throw new InvalidOperationException("python.org did not return the requested file.");
+    }
+
+    private static void VerifyPythonInstaller(string path)
+    {
+        string verify = "$sig = Get-AuthenticodeSignature -LiteralPath '" + path.Replace("'", "''") + "'\n" +
+            "if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.GetNameInfo('SimpleName', $false) " +
+            "-ceq 'Python Software Foundation') { exit 0 }; exit 1";
+        string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        string args = "-NoLogo -NoProfile -NonInteractive -EncodedCommand " +
+            Convert.ToBase64String(Encoding.Unicode.GetBytes(verify));
+        RunChecked(powershell, args, Environment.SystemDirectory, null,
+            "The download could not be verified as a Python Software Foundation installer.");
+    }
+
+    private static string InstallPython(Action<string> log)
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "lini-python-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string installer = Path.Combine(folder, "python-setup.exe");
+        try
+        {
+            log("No compatible Python found. Checking python.org for the latest supported release...");
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            Version version;
+            using (var response = OpenPythonDownload("/downloads/windows/"))
+            using (var reader = new StreamReader(response.GetResponseStream()))
+                version = SelectPythonRelease(reader.ReadToEnd());
+            if (version == null)
+                throw new InvalidOperationException("No compatible 64-bit Python installer was listed on python.org.");
+
+            log("Downloading Python " + version + " (64-bit)...");
+            using (var response = OpenPythonDownload("/ftp/python/" + version + "/python-" + version + "-amd64.exe"))
+            using (var source = response.GetResponseStream())
+            using (var destination = File.Open(installer, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                source.CopyTo(destination);
+
+            VerifyPythonInstaller(installer);
+            log("Installing Python " + version + " for this Windows account...");
+            int result = Run(installer, "/quiet /norestart InstallAllUsers=0 Include_launcher=0 " +
+                "Include_pip=1 Include_test=0 Include_doc=0 Shortcuts=0 PrependPath=0", folder, log);
+            if (result != 0 && result != 3010)
+                throw new InvalidOperationException("Python Setup exited with code " + result + ". Click Retry to try again.");
+
+            string python = FindPython();
+            if (python != null) return python;
+            if (result == 3010)
+                throw new InvalidOperationException("Restart Windows to finish installing Python, then run liNi Setup again.");
+            throw new InvalidOperationException("Python Setup finished, but liNi could not find a compatible Python installation.");
+        }
+        catch (WebException error)
+        {
+            throw new InvalidOperationException("Could not download Python from python.org. Check your connection and click Retry. " +
+                error.Message, error);
+        }
+        finally
+        {
             try
             {
-                if (Run(candidate, "-I -c " + Quote("import ensurepip, sys, sysconfig; sys.exit(0 if sys.version_info >= (3, 11) and sysconfig.get_platform() == 'win-amd64' else 1)"),
-                    Environment.GetFolderPath(Environment.SpecialFolder.Windows), null) == 0)
-                    return candidate;
+                File.Delete(installer);
+                Directory.Delete(folder);
             }
-            catch (Win32Exception) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
-        throw new InvalidOperationException("Install 64-bit Python 3.11 or newer from python.org, then click Retry.");
     }
 
     private static ProcessStartInfo LaunchInfo(string appPath)

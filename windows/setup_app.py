@@ -436,7 +436,7 @@ class SetupDialog(QDialog):
         self.wheel_hex_input.textEdited.connect(self._on_hex_edited)
 
         self.wheel_target_label = QLabel()
-        self.wheel_system_btn = QPushButton("OS Picker…")
+        self.wheel_system_btn = QPushButton("OS Picker.")
         self.wheel_system_btn.clicked.connect(self._open_system_color_dialog)
 
         self.startup_checkbox = QCheckBox("Launch liNi automatically when I sign in to Windows 11")
@@ -469,7 +469,7 @@ class SetupDialog(QDialog):
         memory.addRow("Conversation history", memory_row)
         general_cards = [
             self._studio_card("Profile", profile),
-            self._studio_card("Memory", memory, "Keeps the latest turns on this device. A turn is your message and liNi’s reply."),
+            self._studio_card("Memory", memory, "Keeps the latest turns on this device. A turn is your message and liNi's reply."),
         ]
 
         nvidia = self._studio_form()
@@ -529,9 +529,13 @@ class SetupDialog(QDialog):
         provider_cards = [
             self._studio_card("NVIDIA NIM", nvidia),
             self._studio_card("Groq", groq),
-            self._studio_card("LM Studio", local),
             self._studio_card("Tavily web search", search),
         ]
+        self._advanced_provider_panel = QWidget()
+        advanced_cards = QVBoxLayout(self._advanced_provider_panel)
+        advanced_cards.setContentsMargins(0, 0, 0, 0)
+        advanced_cards.setSpacing(12)
+        advanced_cards.addWidget(self._studio_card("LM Studio", local))
         if IS_WINDOWS:
             free = self._studio_form()
             free.addRow(self.freellmapi_enabled)
@@ -544,9 +548,16 @@ class SetupDialog(QDialog):
             self.freellmapi_model.setCurrentIndex(self.freellmapi_model.findData(current["freeLlmApiModel"]))
             free.addRow("Routing", self.freellmapi_model)
             free.addRow("Local endpoint", self._muted(FREELLMAPI_BASE_URL))
-            provider_cards.insert(-1, self._studio_card(
+            advanced_cards.addWidget(self._studio_card(
                 "FreeLLMAPI", free, "Start FreeLLMAPI on this PC and paste its unified API key.",
             ))
+        self._advanced_provider_toggle = QCheckBox("Advanced")
+        self._advanced_provider_toggle.setToolTip(
+            "Show LM Studio and FreeLLMAPI settings" if IS_WINDOWS else "Show LM Studio settings"
+        )
+        self._advanced_provider_toggle.toggled.connect(self._advanced_provider_panel.setVisible)
+        self._advanced_provider_panel.hide()
+        provider_cards.extend((self._advanced_provider_toggle, self._advanced_provider_panel))
 
         self._theme_form = self._studio_form()
         self._theme_form.addRow("Color style", self.accent_mode_combo)
@@ -805,12 +816,12 @@ class SetupDialog(QDialog):
         remove = QPushButton("Remove Whisper")
         download.setEnabled(not downloads.running)
         cancel.setEnabled(downloads.running)
-        model_status = self._muted("Downloading…" if downloads.running else "")
+        model_status = self._muted("Downloading." if downloads.running else "")
 
         def start():
             download.setEnabled(False)
             cancel.setEnabled(True)
-            model_status.setText("Downloading missing voice files…")
+            model_status.setText("Downloading missing voice files.")
             downloads.start()
 
         def remove_models():
@@ -906,7 +917,7 @@ class SetupDialog(QDialog):
         heading = QLabel(title)
         heading.setObjectName("StudioCardTitle")
         if help_text:
-            help_icon = QLabel("ⓘ")
+            help_icon = QLabel("?")
             help_icon.setObjectName("StudioInfoIcon")
             help_icon.setAccessibleName(f"About {title.lower()}")
             help_icon.setAccessibleDescription(help_text)
@@ -1045,8 +1056,11 @@ class SetupDialog(QDialog):
         self._navigation_buttons.button(index).setChecked(True)
         self._settings_pages.setCurrentIndex(index)
         if field is not None:
-            field.setFocus()
             scroll = self._settings_pages.currentWidget().findChild(QScrollArea)
+            if self._advanced_provider_panel.isAncestorOf(field):
+                self._advanced_provider_toggle.setChecked(True)
+                scroll.widget().layout().activate()
+            field.setFocus()
             scroll.ensureWidgetVisible(field)
 
 
@@ -1072,7 +1086,7 @@ class SetupDialog(QDialog):
         if catalog is None:
             return "No saved app list yet."
         source = "Groq" if catalog.source == "groq" else "Local filter"
-        return f"{len(catalog_names(catalog.apps))} saved apps · {source} · {catalog.updated}"
+        return f"{len(catalog_names(catalog.apps))} saved apps � {source} � {catalog.updated}"
 
     def _app_list_keys(self) -> tuple[str, str]:
         if not self.filter_apps_with_groq.isChecked():
@@ -1537,7 +1551,7 @@ class SkillManagerDialog(QDialog):
                     else "UNTRUSTED"
                 )
                 if not skill.enabled:
-                    badge_text += " · DISABLED"
+                    badge_text += " � DISABLED"
                 badge = QLabel(badge_text)
                 badge.setStyleSheet(f"color: {badge_color}; font-weight: 700; border: none;")
                 top_row.addWidget(badge)
@@ -1551,7 +1565,7 @@ class SkillManagerDialog(QDialog):
                 card_layout.addLayout(top_row)
 
                 meta = QLabel(
-                    f"{skill.description}\nSHA-256: {skill.sha256[:16]}… · {skill.trust_reason}"
+                    f"{skill.description}\nSHA-256: {skill.sha256[:16]}. � {skill.trust_reason}"
                 )
                 meta.setWordWrap(True)
                 meta.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none;")
@@ -1567,9 +1581,9 @@ class SkillManagerDialog(QDialog):
             lines = []
             for entry in history:
                 lines.append(
-                    f"[{entry.get('timestamp', '')}] {entry.get('skill', '?')} · "
-                    f"status={entry.get('status', '?')} exit={entry.get('exitCode', '?')} · "
-                    f"sha256={str(entry.get('sha256', ''))[:10]} · {entry.get('error') or entry.get('reason') or ''}"
+                    f"[{entry.get('timestamp', '')}] {entry.get('skill', '?')} � "
+                    f"status={entry.get('status', '?')} exit={entry.get('exitCode', '?')} � "
+                    f"sha256={str(entry.get('sha256', ''))[:10]} � {entry.get('error') or entry.get('reason') or ''}"
                 )
             self._history_label.setText("\n".join(lines))
 
