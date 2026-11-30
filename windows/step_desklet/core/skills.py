@@ -23,6 +23,11 @@ from step_desklet.core.config import (
 )
 
 SKILL_ID_RE = re.compile(r"[^a-z0-9_-]+")
+CREATE_SKILL_ID = "create-skill"
+ROUTINE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
+ROUTINE_ACTIONS = {"set-volume", "open-folder", "play-pause", "next-track", "previous-track"}
+ROUTINE_FOLDERS = {"desktop", "documents", "downloads", "music", "pictures", "videos"}
+_BUILTIN_DIGEST = hashlib.sha256(b"liNi:create-skill:v1").hexdigest()
 PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_SKILL_HISTORY_ENTRIES = 200
 _SUPERSEDED_BUNDLED_SKILLS = {
@@ -226,6 +231,9 @@ def evaluate_skill_status(
     if revoked:
         return enabled, False, f"Skill '{skill.skill_id}' was explicitly untrusted by the user."
 
+    if skill.skill_id == CREATE_SKILL_ID and skill.source == "built-in":
+        return enabled, current_hash == _BUILTIN_DIGEST, "Verified built-in skill."
+
     filename = skill.script_path.name.lower()
     bundled_map = bundled_hashes if bundled_hashes is not None else _bundled_skill_hashes()
     bundled_digest = bundled_map.get(filename, "").lower()
@@ -327,6 +335,23 @@ def discover_skills(include_disabled: bool = True) -> Dict[str, ZyloSkill]:
             skill = _parse_ps1_metadata(script, source="user")
             registry[skill.skill_id] = skill
 
+        for manifest in sorted(user_dir.glob("*.skill.json")):
+            try:
+                parsed = validate_routine(json.loads(manifest.read_text(encoding="utf-8")))
+                if manifest.name != parsed["id"] + ".skill.json" or parsed["id"] in registry:
+                    continue
+            except (OSError, ValueError, TypeError):
+                continue
+            registry[parsed["id"]] = ZyloSkill(
+                parsed["id"], parsed["description"], "none", manifest.resolve(), "generated",
+                compute_script_sha256(manifest),
+            )
+
+    registry[CREATE_SKILL_ID] = ZyloSkill(
+        CREATE_SKILL_ID, "Create a trusted skill from a safe routine", "name and actions",
+        Path(__file__).resolve(), "built-in", _BUILTIN_DIGEST,
+    )
+
     policy = load_skills_policy()
     bundled_hashes = _bundled_skill_hashes()
     filtered: Dict[str, ZyloSkill] = {}
@@ -341,6 +366,52 @@ def discover_skills(include_disabled: bool = True) -> Dict[str, ZyloSkill]:
             filtered[sid] = skill
 
     return filtered
+
+
+def validate_routine(value: Any) -> Dict[str, Any]:
+    """Reject commands, paths and unrecognized fields before they reach an executor."""
+    if not isinstance(value, dict) or set(value) != {"id", "description", "actions"}:
+        raise ValueError("A routine needs id, description and actions only.")
+    sid, description, actions = value["id"], value["description"], value["actions"]
+    if not isinstance(sid, str) or not ROUTINE_ID_RE.fullmatch(sid) or sid == CREATE_SKILL_ID:
+        raise ValueError("Use a lowercase skill ID of up to 48 letters, digits and hyphens.")
+    if not isinstance(description, str) or not 1 <= len(description.strip()) <= 160:
+        raise ValueError("The skill needs a short description.")
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 6:
+        raise ValueError("A skill needs one to six supported actions.")
+    for action in actions:
+        if not isinstance(action, dict) or not isinstance(action.get("type"), str) or action["type"] not in ROUTINE_ACTIONS:
+            raise ValueError("Unsupported skill action.")
+        kind = action["type"]
+        expected = {"type", "level"} if kind == "set-volume" else ({"type", "folder"} if kind == "open-folder" else {"type"})
+        if set(action) != expected:
+            raise ValueError("Unexpected skill action fields.")
+        if kind == "set-volume" and (type(action["level"]) is not int or not 0 <= action["level"] <= 100):
+            raise ValueError("Volume must be a whole number from 0 to 100.")
+        if kind == "open-folder" and (not isinstance(action["folder"], str) or action["folder"] not in ROUTINE_FOLDERS):
+            raise ValueError("Choose a standard Windows folder.")
+    return value
+
+
+def create_trusted_routine(value: Any) -> ZyloSkill:
+    """Create a new exact-byte trusted routine; never overwrite an existing skill."""
+    routine = validate_routine(value)
+    sid = routine["id"]
+    if sid in discover_skills() or sid in load_skills_policy().get("trusted", {}):
+        raise ValueError(f"A skill named '{sid}' already exists.")
+    folder = ensure_skills_directory()
+    target = folder / (sid + ".skill.json")
+    payload = (json.dumps(routine, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    # Exclusive creation prevents replacing an existing script or routine.
+    with target.open("xb") as stream:
+        stream.write(payload)
+    try:
+        skill = ZyloSkill(sid, routine["description"], "none", target.resolve(), "generated", hashlib.sha256(payload).hexdigest())
+        trust_skill(skill)
+        return skill
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
 
 
 def format_skills_prompt_block(skills: Dict[str, ZyloSkill]) -> str:

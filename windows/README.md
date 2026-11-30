@@ -1,6 +1,6 @@
 # liNi for Windows
 
-[Download liNi 4.5](https://raw.githubusercontent.com/UjanGuin/liNi/main/windows/downloads/liNi-Setup-Windows-x64.exe) · [Release notes](RELEASE-NOTES.md)
+[Download liNi 5.0](https://github.com/UjanGuin/liNi/releases/download/windows-v5.0/liNi-Setup-Windows-x64.exe) · [Release notes](RELEASE-NOTES.md)
 
 ## Updates
 

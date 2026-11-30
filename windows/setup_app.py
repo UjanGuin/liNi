@@ -636,7 +636,7 @@ class SetupDialog(QDialog):
         skills = QHBoxLayout()
         skills.addWidget(self._muted("Review trusted scripts and their execution history."), 1)
         skills.addWidget(self.skills_manager_btn)
-        system_cards = [self._studio_card("PowerShell skills" if IS_WINDOWS else "Skills", skills)]
+        system_cards = [self._studio_card("Skills", skills)]
         if IS_WINDOWS:
             system_cards.insert(0, self._studio_card("Startup and permissions", system))
             search_depth = self._studio_form()
@@ -1496,7 +1496,7 @@ class SkillManagerDialog(QDialog):
         skills_scroll.setWidgetResizable(True)
         skills_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         skills_scroll.setWidget(self._skills_container)
-        layout.addWidget(QLabel("Discovered zylo_skills/ Modules:"))
+        layout.addWidget(QLabel("Installed skills:"))
         layout.addWidget(skills_scroll, 2)
 
         hist_header = QHBoxLayout()
@@ -1545,7 +1545,7 @@ class SkillManagerDialog(QDialog):
 
         skills = discover_skills(include_disabled=True)
         if not skills:
-            self._skills_layout.addWidget(QLabel("No .ps1 skill modules found in zylo_skills/."))
+            self._skills_layout.addWidget(QLabel("No skills found."))
         else:
             for skill in skills.values():
                 card = QWidget()

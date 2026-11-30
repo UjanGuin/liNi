@@ -71,6 +71,44 @@ class SkillSecurityAndHistoryTests(unittest.TestCase):
         )
         return script
 
+    def test_create_skill_is_trusted_without_running_and_edit_requires_new_approval(self):
+        class Client:
+            def __init__(self):
+                self.calls = []
+
+            def complete(self, **kwargs):
+                self.calls.append(kwargs["messages"])
+                return json.dumps({"id": "focus-mode", "description": "Open Documents and set volume",
+                                   "actions": [{"type": "set-volume", "level": 30},
+                                               {"type": "open-folder", "folder": "documents"}]})
+
+        client = Client()
+        worker = worker_mod.StepAIWorker(api_key="", client=client)
+        original_windows = worker_mod.IS_WINDOWS
+        worker_mod.IS_WINDOWS = True
+        try:
+            answer = worker.process_request_sync("create a skill named focus-mode to open Documents and set volume to 30")
+        finally:
+            worker_mod.IS_WINDOWS = original_windows
+        self.assertIn("Created and trusted", answer)
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(len(client.calls[0]), 2)  # no chat history or untrusted search content
+        skill = skills_mod.discover_skills()["focus-mode"]
+        self.assertEqual(skill.source, "generated")
+        self.assertTrue(skill.trusted)
+        self.assertTrue(skills_mod.authorize_skill_execution(skill)[0])
+        skill.script_path.write_text(skill.script_path.read_text() + " ", encoding="utf-8")
+        self.assertFalse(skills_mod.authorize_skill_execution(skills_mod.discover_skills()["focus-mode"])[0])
+
+    def test_creator_disabled_and_unrecognized_actions_cannot_be_trusted(self):
+        self.assertIn(skills_mod.CREATE_SKILL_ID, skills_mod.discover_skills())
+        skills_mod.set_skill_enabled(skills_mod.CREATE_SKILL_ID, False)
+        self.assertFalse(skills_mod.authorize_skill_execution(skills_mod.discover_skills()[skills_mod.CREATE_SKILL_ID])[0])
+        with self.assertRaises(ValueError):
+            skills_mod.create_trusted_routine({"id": "bad", "description": "bad action",
+                                               "actions": [{"type": "run-command", "command": "hello"}]})
+        self.assertNotIn("bad", skills_mod.discover_skills())
+
     def test_custom_skill_untrusted_until_approved_and_invalidated_on_edit(self):
         script = self._drop_custom_skill()
         discovered = skills_mod.discover_skills()

@@ -34,16 +34,22 @@ from step_desklet.core.installed_apps import (
 )
 from step_desklet.win11.shell_open import LaunchOutcome, open_windows_item
 from step_desklet.core.skills import (
+    CREATE_SKILL_ID,
     ZyloSkill,
     authorize_skill_execution,
     build_skill_command,
+    compute_script_sha256,
+    create_trusted_routine,
     discover_skills,
     format_skills_prompt_block,
     record_skill_execution,
+    validate_routine,
 )
 
 IS_WINDOWS = sys.platform == "win32"
 FIND_FILE_SKILL = "find-file"
+CREATE_SKILL_RE = re.compile(r"^(?:please\s+)?(?:(?:can|could|would)\s+you\s+|i\s+want\s+you\s+to\s+)?(?:create|make|add|build)\s+(?:me\s+)?(?:a\s+|an\s+)?(?:new\s+|custom\s+)?skill\b|^/create-skill\b|^use\s+create-skill\b", re.I)
+RUN_SKILL_RE = re.compile(r"^(?:please\s+)?(?:run|execute)\s+skill\s+([a-z][a-z0-9-]{0,47})\s*[.!]?\s*$", re.I)
 ENV_HINT_PATH = r"%APPDATA%\ZYLO\step-desklet.env" if IS_WINDOWS else "~/.config/step-desklet.env"
 
 
@@ -1110,6 +1116,20 @@ class StepAIWorker(QObject):
                 self._remember_turn(user_text, reply)
                 return reply
         installed_skills = discover_skills()
+        if IS_WINDOWS and CREATE_SKILL_RE.search(user_text or ""):
+            reply = self._create_skill_from_request(user_text, installed_skills, status_callback)
+            self._remember_turn(user_text, reply)
+            return reply
+        run_match = RUN_SKILL_RE.fullmatch(user_text or "") if IS_WINDOWS else None
+        if run_match:
+            selected = installed_skills.get(run_match[1].lower())
+            if selected is None:
+                reply = f"Skill '{run_match[1]}' is not installed."
+            else:
+                command, result = self._execute_skill(selected, {}, "User requested this skill", status_callback)
+                reply = self._build_feedback(command, result)
+            self._remember_turn(user_text, reply)
+            return reply
         volume = SET_VOLUME_RE.fullmatch(user_text or "") if IS_WINDOWS else None
         if volume:
             reply = self._set_volume(installed_skills.get("media-controls"), float(volume[1]), status_callback)
@@ -1458,20 +1478,110 @@ class StepAIWorker(QObject):
             return str(result["stderr"])
         return "Windows couldn't change the default output volume."
 
+    def _create_skill_from_request(self, request: str, skills: Dict[str, ZyloSkill], status_callback) -> str:
+        creator = skills.get(CREATE_SKILL_ID)
+        if creator is None or not authorize_skill_execution(creator)[0]:
+            return "The create-skill skill is disabled or untrusted. Enable it in Manage Skills."
+        if self.is_cancelled():
+            raise OperationCancelledError("Operation cancelled.")
+        prompt = (
+            "You turn the user's request into ONE declarative Windows skill. Return JSON only, "
+            'with exactly {"id":"lowercase-hyphen-name","description":"short purpose","actions":[...]}. '
+            "Actions may be set-volume with integer level 0..100, open-folder with folder "
+            "desktop/documents/downloads/music/pictures/videos, or play-pause, next-track, "
+            "previous-track with no other fields. One to six actions. No scripts, shell, "
+            "file paths, downloads, arbitrary applications, or custom code. "
+            "If the request cannot be represented, return {\"error\":\"explanation\"}."
+        )
+        if status_callback:
+            status_callback("Designing a skill…")
+        raw = self.client.complete(
+            model=self.model, messages=[{"role": "system", "content": prompt}, {"role": "user", "content": request}],
+            temperature=0, max_tokens=800, status_callback=status_callback,
+        )
+        data = self._extract_json(raw)
+        if not isinstance(data, dict):
+            return "I couldn't create a skill from that response. Describe the name and supported actions."
+        if "error" in data:
+            return str(data["error"])[:200]
+        try:
+            skill = create_trusted_routine(data)
+        except (OSError, ValueError, TypeError) as exc:
+            return f"I couldn't create the skill: {exc}"
+        record_skill_execution(skill.skill_id, script_path=str(skill.script_path), sha256=skill.sha256,
+                               status="created", reason="Created by create-skill; no actions executed.")
+        return f"Created and trusted '{skill.skill_id}'. Say 'run skill {skill.skill_id}' to execute it. Manage it in Manage Skills."
+
+    def _run_generated_skill(self, skill: ZyloSkill, status_callback) -> Dict[str, Any]:
+        from PyQt6.QtCore import QStandardPaths
+        result = {"command": f"run skill {skill.skill_id}", "status": CMD_STATUS_FAILED,
+                  "exit_code": 1, "stdout": "", "stderr": "", "cwd": self.current_working_dir}
+        if not IS_WINDOWS:
+            result["stderr"] = "Skills require Windows."
+            return result
+        try:
+            # The manifest must still match the bytes approved by the user.
+            if compute_script_sha256(skill.script_path) != skill.sha256:
+                raise ValueError("Skill contents changed after trust approval.")
+            manifest = validate_routine(json.loads(skill.script_path.read_text(encoding="utf-8")))
+            if manifest["id"] != skill.skill_id or compute_script_sha256(skill.script_path) != skill.sha256:
+                raise ValueError("Skill contents changed after trust approval.")
+            output = []
+            for action in manifest["actions"]:
+                if self.is_cancelled():
+                    raise OperationCancelledError("Operation cancelled.")
+                kind = action["type"]
+                if status_callback:
+                    status_callback(f"Running skill ({skill.skill_id}): {kind}")
+                if kind == "open-folder":
+                    locations = {"desktop": QStandardPaths.StandardLocation.DesktopLocation,
+                                 "documents": QStandardPaths.StandardLocation.DocumentsLocation,
+                                 "downloads": QStandardPaths.StandardLocation.DownloadLocation,
+                                 "music": QStandardPaths.StandardLocation.MusicLocation,
+                                 "pictures": QStandardPaths.StandardLocation.PicturesLocation,
+                                 "videos": QStandardPaths.StandardLocation.MoviesLocation}
+                    folder = QStandardPaths.writableLocation(locations[action["folder"]])
+                    if not folder or not os.path.isdir(folder):
+                        raise ValueError(f"Windows folder unavailable: {action['folder']}")
+                    outcome = open_windows_item(folder)
+                    if outcome == LaunchOutcome.UNCONFIRMED:
+                        raise ValueError(f"Could not confirm opening {action['folder']}.")
+                    output.append(f"Opened {action['folder']} ({outcome.value}).")
+                else:
+                    media = discover_skills().get("media-controls")
+                    if media is None or not authorize_skill_execution(media)[0]:
+                        raise ValueError("The media-controls skill is unavailable or untrusted.")
+                    media_actions = {"play-pause": "playpause", "next-track": "next", "previous-track": "prev"}
+                    args = {"Action": "setvolume", "Level": action["level"]} if kind == "set-volume" else {"Action": media_actions[kind]}
+                    _, media_result = self._execute_skill(media, args, "Routine action", status_callback)
+                    if media_result.get("status") != CMD_STATUS_COMPLETED:
+                        raise ValueError(str(media_result.get("stderr") or "Media action failed."))
+                    output.append(str(media_result.get("stdout") or kind).strip())
+            result.update(status=CMD_STATUS_COMPLETED, exit_code=0, stdout="\n".join(output))
+        except OperationCancelledError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            result["stderr"] = str(exc)
+        return result
+
     def _execute_skill(
         self, skill: ZyloSkill, args: Dict[str, Any], reason: str,
         status_callback: Optional[Callable[[str], None]],
     ) -> tuple[str, Dict[str, Any]]:
         if self.is_cancelled():
             raise OperationCancelledError("Operation cancelled.")
-        command = build_skill_command(skill, args)
+        command = f"run skill {skill.skill_id}" if skill.source == "generated" else build_skill_command(skill, args)
         authorized, detail = authorize_skill_execution(skill)
         local_lookup = skill.skill_id in {INSTALLED_APPS_SKILL, FIND_FILE_SKILL}
         result = {
             "command": command, "status": CMD_STATUS_REQUIRES_PERMISSION,
             "exit_code": 1, "stdout": "", "stderr": detail, "cwd": self.current_working_dir,
         }
-        if authorized and IS_WINDOWS:
+        if authorized and skill.source == "generated":
+            result = self._run_generated_skill(skill, status_callback)
+        elif authorized and skill.skill_id == CREATE_SKILL_ID:
+            result["stderr"] = "Ask liNi to create a skill and describe its actions."
+        elif authorized and IS_WINDOWS:
             if status_callback:
                 if skill.skill_id == INSTALLED_APPS_SKILL:
                     status_callback("Running skill (installed-apps): Checking installed Windows apps…")
