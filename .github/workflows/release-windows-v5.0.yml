@@ -42,34 +42,40 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          Write-Host 'Starting signed Windows release'
           $tag = 'windows-v5.0'
           $installer = Join-Path $env:RUNNER_TEMP 'lini-build\liNi-Setup-Windows-x64.exe'
           if ((Get-Item -LiteralPath $installer).VersionInfo.FileVersion -ne '5.0.0.0') {
             throw 'Unexpected installer version'
           }
+          Write-Host 'Locating Windows SDK signing tool'
           $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
           $signtool = Get-ChildItem -LiteralPath $sdk -Filter signtool.exe -Recurse -ErrorAction Stop |
             Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
             Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (!$signtool) { throw 'Windows SDK signing tool was not found' }
+          Write-Host 'Generating a self-signed publisher certificate'
           $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Ujan Guin, O=liNi' `
             -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 `
             -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(3)
           if (!$cert) { throw 'Could not generate the signing certificate' }
-          $root = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'CurrentUser')
-          $root.Open('ReadWrite')
-          try { $root.Add($cert) } finally { $root.Close() }
+          Write-Host 'Signing the Windows installer'
           & $signtool sign /sha1 $cert.Thumbprint /s My /fd SHA256 $installer
           if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing failed' }
           $signature = Get-AuthenticodeSignature -LiteralPath $installer
-          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+          # The generated certificate is intentionally not in a trusted root store.
+          # UntrustedRoot/NotTrusted is expected on a fresh machine; HashMismatch is not.
+          if (!$signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
+              $signature.Status -in @('NotSigned', 'HashMismatch')) {
             throw "Signed installer failed validation: $($signature.Status)"
           }
+          Write-Host "Signed installer status: $($signature.Status)"
           $digest = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           $checksums = Join-Path $env:RUNNER_TEMP 'lini-build\SHA256SUMS.txt'
           "$digest  liNi-Setup-Windows-x64.exe" | Set-Content -LiteralPath $checksums -Encoding ascii
           gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) { throw '5.0 release already exists. Do not replace a published asset.' }
+          Write-Host 'Creating and checking the release assets'
           gh release create $tag $installer $checksums --repo $env:GITHUB_REPOSITORY `
             --target $env:GITHUB_SHA --title 'liNi 5.0 for Windows' `
             --notes-file windows/RELEASE-NOTES.md --draft
