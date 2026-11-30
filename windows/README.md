@@ -1,6 +1,6 @@
 # liNi for Windows
 
-[Download liNi 4.4](https://raw.githubusercontent.com/UjanGuin/liNi/main/windows/downloads/liNi-Setup-Windows-x64.exe) · [Release notes](RELEASE-NOTES.md)
+[Download liNi 4.5](https://raw.githubusercontent.com/UjanGuin/liNi/main/windows/downloads/liNi-Setup-Windows-x64.exe) · [Release notes](RELEASE-NOTES.md)
 
 ## Updates
 
@@ -9,7 +9,7 @@ liNi checks GitHub when it starts. Click the update icon beside the desklet name
 ## Install or upgrade
 
 1. On Windows 11 x64, open liNi-Setup-Windows-x64.exe and click **Install**. If liNi is running, close it from the tray before retrying.
-2. Setup uses an existing compatible Python or downloads and installs one automatically. Internet access is required for first-time setup. The liNi installer is unsigned.
+2. Setup uses an existing compatible Python or downloads and installs one automatically. Internet access is required for first-time setup. The installer is self-signed. Windows may show a publisher warning.
 3. Search the Start menu for **liNi Desktop Assistant** or **liNi Chats**.
 
 Upgrades carry forward your settings, API keys, conversations, skills, and any downloaded Whisper model. Existing profiles live under %APPDATA%\ZYLO and model files under %LOCALAPPDATA%\ZYLO\models.

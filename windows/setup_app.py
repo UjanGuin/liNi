@@ -40,8 +40,10 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -157,6 +159,12 @@ SETTINGS_STYLE = """
     QPushButton:focus { border-color: #b3a1ff; }
     QPushButton:pressed { background: #202231; }
     QPushButton:disabled { color: #7f879e; }
+    QToolButton#StudioAdvanced {
+        color: #eeebf8; background: #25283a; border: 1px solid #3b4057;
+        border-radius: 8px; padding: 8px 12px;
+    }
+    QToolButton#StudioAdvanced:hover { background: #303449; border-color: #575c77; }
+    QToolButton#StudioAdvanced:focus { border-color: #b3a1ff; }
     QPushButton#StudioNav {
         text-align: left; padding: 9px 12px; border: 1px solid transparent;
         color: #b9c0d5; background: transparent;
@@ -551,13 +559,25 @@ class SetupDialog(QDialog):
             advanced_cards.addWidget(self._studio_card(
                 "FreeLLMAPI", free, "Start FreeLLMAPI on this PC and paste its unified API key.",
             ))
-        self._advanced_provider_toggle = QCheckBox("Advanced")
-        self._advanced_provider_toggle.setToolTip(
+        advanced_toggle = self._advanced_provider_toggle = QToolButton()
+        advanced_toggle.setObjectName("StudioAdvanced")
+        advanced_toggle.setText("Advanced")
+        advanced_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        advanced_toggle.setArrowType(Qt.ArrowType.DownArrow)
+        advanced_toggle.setCheckable(True)
+        advanced_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        advanced_toggle.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        advanced_toggle.setToolTip(
             "Show LM Studio and FreeLLMAPI settings" if IS_WINDOWS else "Show LM Studio settings"
         )
-        self._advanced_provider_toggle.toggled.connect(self._advanced_provider_panel.setVisible)
+        advanced_toggle.toggled.connect(self._advanced_provider_panel.setVisible)
+        advanced_toggle.toggled.connect(
+            lambda expanded: advanced_toggle.setArrowType(
+                Qt.ArrowType.UpArrow if expanded else Qt.ArrowType.DownArrow
+            )
+        )
         self._advanced_provider_panel.hide()
-        provider_cards.extend((self._advanced_provider_toggle, self._advanced_provider_panel))
+        provider_cards.extend((advanced_toggle, self._advanced_provider_panel))
 
         self._theme_form = self._studio_form()
         self._theme_form.addRow("Color style", self.accent_mode_combo)
