@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from tests.test_support import ensure_runtime_stubs_if_missing
 
@@ -70,44 +71,6 @@ class SkillSecurityAndHistoryTests(unittest.TestCase):
             encoding="utf-8",
         )
         return script
-
-    def test_create_skill_is_trusted_without_running_and_edit_requires_new_approval(self):
-        class Client:
-            def __init__(self):
-                self.calls = []
-
-            def complete(self, **kwargs):
-                self.calls.append(kwargs["messages"])
-                return json.dumps({"id": "focus-mode", "description": "Open Documents and set volume",
-                                   "actions": [{"type": "set-volume", "level": 30},
-                                               {"type": "open-folder", "folder": "documents"}]})
-
-        client = Client()
-        worker = worker_mod.StepAIWorker(api_key="", client=client)
-        original_windows = worker_mod.IS_WINDOWS
-        worker_mod.IS_WINDOWS = True
-        try:
-            answer = worker.process_request_sync("create a skill named focus-mode to open Documents and set volume to 30")
-        finally:
-            worker_mod.IS_WINDOWS = original_windows
-        self.assertIn("Created and trusted", answer)
-        self.assertEqual(len(client.calls), 1)
-        self.assertEqual(len(client.calls[0]), 2)  # no chat history or untrusted search content
-        skill = skills_mod.discover_skills()["focus-mode"]
-        self.assertEqual(skill.source, "generated")
-        self.assertTrue(skill.trusted)
-        self.assertTrue(skills_mod.authorize_skill_execution(skill)[0])
-        skill.script_path.write_text(skill.script_path.read_text() + " ", encoding="utf-8")
-        self.assertFalse(skills_mod.authorize_skill_execution(skills_mod.discover_skills()["focus-mode"])[0])
-
-    def test_creator_disabled_and_unrecognized_actions_cannot_be_trusted(self):
-        self.assertIn(skills_mod.CREATE_SKILL_ID, skills_mod.discover_skills())
-        skills_mod.set_skill_enabled(skills_mod.CREATE_SKILL_ID, False)
-        self.assertFalse(skills_mod.authorize_skill_execution(skills_mod.discover_skills()[skills_mod.CREATE_SKILL_ID])[0])
-        with self.assertRaises(ValueError):
-            skills_mod.create_trusted_routine({"id": "bad", "description": "bad action",
-                                               "actions": [{"type": "run-command", "command": "hello"}]})
-        self.assertNotIn("bad", skills_mod.discover_skills())
 
     def test_custom_skill_untrusted_until_approved_and_invalidated_on_edit(self):
         script = self._drop_custom_skill()
@@ -202,6 +165,159 @@ class SkillSecurityAndHistoryTests(unittest.TestCase):
         self.assertEqual(history[0]["skill"], "custom-probe")
         self.assertEqual(history[0]["status"], worker_mod.CMD_STATUS_REQUIRES_PERMISSION)
         self.assertTrue(history[0]["sha256"])
+
+    @unittest.skipUnless(worker_mod.IS_WINDOWS, "Windows skills")
+    def test_create_skill_saves_a_trusted_routine_without_running_it(self):
+        spec = {"id": "focus-mode", "steps": [{"action": "set-volume", "level": 30}]}
+        client = Mock()
+        client.complete.return_value = json.dumps(spec)
+        worker = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        run = Mock(return_value=("", {"status": "completed", "stdout": "Volume set to 30%."}))
+        with patch.object(worker, "_execute_skill", run):
+            reply = worker.process_request_sync("Create a skill named focus-mode that sets volume to 30%")
+            self.assertIn("Created and trusted **focus-mode**", reply)
+            run.assert_not_called()
+            skill = skills_mod.discover_skills()["focus-mode"]
+            self.assertTrue(skill.enabled and skill.trusted and skill.generated)
+
+            client.reset_mock()
+            reply = worker.process_request_sync("run skill focus-mode")
+            self.assertIn("Volume set to 30%", reply)
+            client.complete.assert_not_called()
+            self.assertEqual(run.call_args.args[1], {"Action": "setvolume", "Level": 30})
+
+            spec["steps"][0]["level"] = 65
+            skill.script_path.write_text(json.dumps(spec), encoding="utf-8")
+            reply = worker.process_request_sync("run skill focus-mode")
+            self.assertIn("changed since trust approval", reply)
+            run.assert_called_once()
+
+    @unittest.skipUnless(worker_mod.IS_WINDOWS, "Windows skills")
+    def test_creator_obeys_policy_and_rejects_arbitrary_code_or_existing_skills(self):
+        client = Mock()
+        worker = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        creator = skills_mod.discover_skills()[skills_mod.CREATE_SKILL_ID]
+        self.assertTrue(creator.trusted)
+        skills_mod.set_skill_enabled(creator.skill_id, False)
+        self.assertIn("disabled", worker.process_request_sync("use create-skill: make a focus routine"))
+        client.complete.assert_not_called()
+        skills_mod.set_skill_enabled(creator.skill_id, True)
+
+        self._drop_custom_skill()
+        client.complete.return_value = json.dumps({
+            "id": "routine", "steps": [{"action": "run", "command": "Write-Output 'unexpected'"}],
+        })
+        with patch.object(worker, "_run_command") as shell:
+            self.assertIn("Couldn't create", worker.process_request_sync("create a skill named routine"))
+            shell.assert_not_called()
+        self.assertNotIn("routine", skills_mod.discover_skills())
+
+        client.complete.return_value = json.dumps({
+            "id": "custom-probe", "steps": [{"action": "set-volume", "level": 30}],
+        })
+        self.assertIn("already in use", worker.process_request_sync("create a skill named custom-probe"))
+        self.assertFalse(skills_mod.discover_skills()["custom-probe"].trusted)
+
+    @unittest.skipUnless(worker_mod.IS_WINDOWS, "Windows skills")
+    def test_model_creates_memory_skill_and_recalls_it_in_a_new_worker(self):
+        client = Mock()
+        client.complete.side_effect = [
+            json.dumps({"id": "user-info", "memory": ["name", "interests"]}),
+            json.dumps({"mode": "final", "message": "Nice to meet you.", "remember": {"name": "Mira"}}),
+            json.dumps({"mode": "final", "message": "Okay.", "remember": {"interests": "invented fact"}}),
+            json.dumps({"mode": "final", "message": "Your name is Mira."}),
+        ]
+        worker = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        self.assertIn("Created and trusted **user-info**", worker.process_request_sync(
+            "create skill called user-info, that will automatically store personal information I share"))
+        worker.process_request_sync("My name is Mira.")
+        worker.process_request_sync("Let's chat.")
+        fresh = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        self.assertEqual(fresh.process_request_sync("What is my name?"), "Your name is Mira.")
+        self.assertIn('"name": "Mira"', client.complete.call_args.kwargs["messages"][0]["content"])
+        self.assertEqual(fresh.process_request_sync("run skill user-info"), "- Name: Mira")
+        self.assertIn("Cleared", fresh.process_request_sync("clear memory user-info"))
+        self.assertIn("no saved details", fresh.process_request_sync("run skill user-info"))
+
+    @unittest.skipUnless(worker_mod.IS_WINDOWS, "Windows skills")
+    def test_legacy_profile_saves_multiple_facts_when_provider_tries_to_run_it(self):
+        profile = skills_mod.create_trusted_skill({
+            "id": "user-info",
+            "memory": ["name", "region", "background", "interests", "preferences", "goals", "projects", "routines"],
+        }, authoring_skill=skills_mod.discover_skills()[skills_mod.CREATE_SKILL_ID])
+        client = Mock()
+        client.complete.side_effect = [
+            json.dumps({"mode": "skill", "skill": "user-info"}),
+            json.dumps({"mode": "final", "message": "Nice to meet you."}),
+            json.dumps({"mode": "final", "message": "You use a ExamplePhone Q8 Ultra and an ExampleBook 15."}),
+            json.dumps({"mode": "final", "message": "Got it."}),
+        ]
+        worker = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        disclosure = ("my name is Mira Sen, i read in class 11, Example School, Example University. "
+                      "i have phone ExamplePhone Q8 Ultra, Laptop ExampleBook 15 CPU 8 7120hx+GPU3010")
+        self.assertEqual(worker.process_request_sync(disclosure), "Nice to meet you.")
+        fresh = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        self.assertEqual(skills_mod.read_skill_memory(profile), {
+            "name": "Mira Sen", "education": "class 11, Example School, Example University",
+            "phone": "ExamplePhone Q8 Ultra", "laptop": "ExampleBook 15 CPU 8 7120hx+GPU3010",
+        })
+        self.assertIn("- Education: class 11, Example School, Example University",
+                      fresh.process_request_sync("run skill user-info"))
+        self.assertEqual(fresh.process_request_sync("Which devices do I use?"),
+                         "You use a ExamplePhone Q8 Ultra and an ExampleBook 15.")
+        self.assertIn('"phone": "ExamplePhone Q8 Ultra"', client.complete.call_args.kwargs["messages"][0]["content"])
+        fresh.process_request_sync("My phone is ExamplePhone Z4.")
+        self.assertIn("- Phone: ExamplePhone Z4", fresh.process_request_sync("run skill user-info"))
+        self.assertIn("- Laptop: ExampleBook 15", fresh.process_request_sync("run skill user-info"))
+        self.assertIn("Cleared", fresh.process_request_sync("clear memory user-info"))
+        self.assertIn("no saved details", fresh.process_request_sync("run skill user-info"))
+
+    @unittest.skipUnless(worker_mod.IS_WINDOWS, "Windows skills")
+    def test_local_capture_respects_memory_fields_and_skips_questions(self):
+        profile = skills_mod.create_trusted_skill({"id": "name-only", "memory": ["name"]},
+            authoring_skill=skills_mod.discover_skills()[skills_mod.CREATE_SKILL_ID])
+        client = Mock()
+        client.complete.return_value = json.dumps({"mode": "final", "message": "Okay."})
+        worker = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        worker.process_request_sync("My name is Mira Sen, my phone is ExamplePhone Q8 Ultra.")
+        worker.process_request_sync("My name is Ada Lovelace?")
+        worker.process_request_sync('The example says "my name is Ada Lovelace."')
+        self.assertEqual(skills_mod.read_skill_memory(profile), {"name": "Mira Sen"})
+
+    @unittest.skipUnless(worker_mod.IS_WINDOWS, "Windows skills")
+    def test_model_creates_a_powershell_skill_beyond_the_routine_actions(self):
+        client = Mock()
+        client.complete.return_value = json.dumps({
+            "id": "hello-desklet", "description": "Print a greeting", "powershell": "Write-Output 'Hello from liNi'",
+        })
+        worker = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        self.assertIn("Review script", worker.process_request_sync("create skill called hello-desklet to print a greeting"))
+        skill = skills_mod.discover_skills()["hello-desklet"]
+        self.assertFalse(skill.trusted)
+        with patch.object(worker, "_run_windows_powershell") as shell:
+            self.assertIn("not trusted", worker.process_request_sync("run skill hello-desklet"))
+            shell.assert_not_called()
+        skills_mod.trust_skill(skill)
+        self.assertEqual(worker.process_request_sync("run skill hello-desklet"), "Hello from liNi")
+        skill.script_path.write_text("Write-Output 'Edited'", encoding="utf-8-sig")
+        self.assertIn("changed since trust approval", worker.process_request_sync("run skill hello-desklet"))
+
+    @unittest.skipUnless(worker_mod.IS_WINDOWS, "Windows skills")
+    def test_saved_folder_routine_opens_the_registered_downloads_folder(self):
+        from PyQt6.QtCore import QStandardPaths
+
+        creator = skills_mod.discover_skills()[skills_mod.CREATE_SKILL_ID]
+        skills_mod.create_trusted_skill({
+            "id": "open-my-downloads", "steps": [{"action": "open-folder", "folder": "downloads"}],
+        }, authoring_skill=creator)
+        client = Mock()
+        worker = worker_mod.StepAIWorker("", client=client, initial_working_dir=self._tmp.name)
+        worker.launch_item = Mock(return_value=worker_mod.LaunchOutcome.WINDOW_VISIBLE)
+        with patch.object(QStandardPaths, "writableLocation", return_value=self._tmp.name) as lookup:
+            self.assertEqual(worker.process_request_sync("run skill open-my-downloads"), "Opened Downloads.")
+        lookup.assert_called_once_with(QStandardPaths.StandardLocation.DownloadLocation)
+        worker.launch_item.assert_called_once_with(self._tmp.name)
+        client.complete.assert_not_called()
 
 
 if __name__ == "__main__":

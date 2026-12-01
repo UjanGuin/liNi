@@ -1,0 +1,16 @@
+{
+  "id": "user-info",
+  "memory": [
+    "name",
+    "region",
+    "background",
+    "interests",
+    "preferences",
+    "goals",
+    "projects",
+    "routines",
+    "education",
+    "phone",
+    "laptop"
+  ]
+}

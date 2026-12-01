@@ -25,21 +25,24 @@ DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects
 
 @dataclass(frozen=True)
 class Release:
-    version: tuple[int, int, int]
+    version: tuple[int, ...]
     url: str
     size: int
     sha256: str
 
     @property
     def label(self):
-        major, minor, patch = self.version
-        return f"{major}.{minor}.{patch}" if patch else f"{major}.{minor}"
+        parts = self.version
+        while len(parts) > 2 and not parts[-1]:
+            parts = parts[:-1]
+        return ".".join(map(str, parts))
 
 
 def latest_windows_update(releases):
     if not isinstance(releases, list):
         raise ValueError("Unexpected release response")
     current_version = tuple(map(int, APP_VERSION.split(".")))
+    current_version += (0,) * (4 - len(current_version))
     latest = None
     for release in releases:
         if not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False:
@@ -47,11 +50,12 @@ def latest_windows_update(releases):
         tag = release.get("tag_name")
         if not isinstance(tag, str):
             continue
-        match = re.fullmatch(r"windows-v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:\.(0|[1-9][0-9]{0,5}))?", tag)
+        part = r"(0|[1-9][0-9]{0,5})"
+        match = re.fullmatch(rf"windows-v{part}\.{part}(?:\.{part}(?:\.{part})?)?", tag)
         if not match:
             continue
-        version = tuple(int(part or "0") for part in match.groups())
-        if version <= (latest.version if latest else current_version):
+        version = tuple(int(component or "0") for component in match.groups())
+        if version <= current_version:
             continue
         url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{INSTALLER_NAME}"
         assets = release.get("assets")
@@ -65,7 +69,8 @@ def latest_windows_update(releases):
             digest = asset.get("digest")
             if (type(size) is int and 0 < size <= MAX_INSTALLER_BYTES
                     and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)):
-                latest = Release(version, url, size, digest[7:].lower())
+                latest = Release(version if version[3] else version[:3], url, size, digest[7:].lower())
+                current_version = version
                 break
     return latest
 

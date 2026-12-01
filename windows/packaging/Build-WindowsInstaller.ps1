@@ -11,9 +11,10 @@ if (-not $OutputDirectory) {
 $output = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $installer = Join-Path $output.FullName "liNi-Setup-Windows-x64.exe"
 $appVersion = & $Python -B -c "import runpy, sys; print(runpy.run_path(sys.argv[1])['APP_VERSION'])" (Join-Path $project "step_desklet/core/version.py")
-if ($LASTEXITCODE -ne 0 -or $appVersion -notmatch '^\d+\.\d+\.\d+$') {
+if ($LASTEXITCODE -ne 0 -or $appVersion -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
     throw "Could not read the liNi application version."
 }
+$expectedInstallerVersion = if ($appVersion.Split('.').Count -eq 3) { "$appVersion.0" } else { $appVersion }
 $compiler = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
     throw "The 64-bit .NET Framework C# compiler is required."
@@ -51,8 +52,8 @@ with ZipFile(sys.argv[2], "w", compression=ZIP_DEFLATED, compresslevel=9) as arc
         throw "Could not compile the Windows installer."
     }
     $installerVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installer).FileVersion
-    if ($installerVersion -ne "$appVersion.0") {
-        throw "Installer version $installerVersion must match application version $appVersion.0."
+    if ($installerVersion -ne $expectedInstallerVersion) {
+        throw "Installer version $installerVersion must match application version $expectedInstallerVersion."
     }
 
     Get-FileHash -LiteralPath $installer -Algorithm SHA256

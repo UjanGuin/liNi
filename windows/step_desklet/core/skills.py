@@ -1,4 +1,4 @@
-"""Dynamic PowerShell plugin discovery, trust verification, disable policy, and audit history for zylo_skills/."""
+"""Discover and manage PowerShell skills and declarative Windows routines."""
 
 from __future__ import annotations
 
@@ -8,7 +8,9 @@ import os
 import re
 import shutil
 import sys
-from dataclasses import dataclass
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -23,13 +25,33 @@ from step_desklet.core.config import (
 )
 
 SKILL_ID_RE = re.compile(r"[^a-z0-9_-]+")
-CREATE_SKILL_ID = "create-skill"
-ROUTINE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,47}$")
-ROUTINE_ACTIONS = {"set-volume", "open-folder", "play-pause", "next-track", "previous-track"}
-ROUTINE_FOLDERS = {"desktop", "documents", "downloads", "music", "pictures", "videos"}
-_BUILTIN_DIGEST = hashlib.sha256(b"liNi:create-skill:v1").hexdigest()
 PARAM_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_SKILL_HISTORY_ENTRIES = 200
+GENERATED_SKILL_SUFFIX = ".skill.json"
+AUTHORED_SCRIPT_SUFFIX = ".authored.ps1"
+AUTHORED_SCRIPT_LIMIT = 24000
+_LEGACY_PROFILE_FIELDS = ("name", "region", "background", "interests", "preferences", "goals", "projects", "routines")
+MEMORY_FIELDS = (*_LEGACY_PROFILE_FIELDS, "education", "phone", "laptop")
+_PRIVATE_MEMORY_TEXT = re.compile(
+    r"@|https?://|(?:\d[ .()+-]*){7,}|\b(?:password|passcode|api[ -]?key|secret|token|pin|otp|"
+    r"aadhaar|passport|bank|credit card|address|diagnos\w*|prescri\w*)\b", re.IGNORECASE,
+)
+_PROFILE_FACT_CUE = re.compile(
+    r"(?:\A|[.,;\n]\s*|\s+and\s+)"
+    r"(?:(?P<name>my\s+name\s+is\s+|name\s*:\s*)"
+    r"|(?P<education>i\s+(?:read|study|am)\s+in\s+(?=(?:class|grade|year)\b)"
+    r"|i\s+study\s+at\s+|education\s*:\s*)"
+    r"|(?P<phone>my\s+phone\s+is\s+|i\s+have\s+(?:(?:a|an)\s+)?phone[:\s]+|phone\s*:\s*|(?<!\A)phone\s+)"
+    r"|(?P<laptop>my\s+laptop\s+is\s+|i\s+have\s+(?:(?:a|an)\s+)?laptop[:\s]+|laptop\s*:\s*|(?<!\A)laptop\s+))",
+    re.IGNORECASE,
+)
+_PROFILE_FACT_END = re.compile(r"\n|[;!](?=\s|$)|(?<!\b[^\W\d_])\.(?=\s|$)")
+_PROFILE_NAME = re.compile(r"[^\W\d_]+(?:[ .’'-]+[^\W\d_]+)*\.?")
+CREATE_SKILL_ID = "create-skill"
+GENERATED_SKILL_LIMIT = 4096
+GENERATED_SKILL_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+GENERATED_FOLDERS = ("desktop", "documents", "downloads", "music", "pictures", "videos")
+GENERATED_MEDIA_ACTIONS = {"play-pause": "playpause", "next-track": "next", "previous-track": "prev"}
 _SUPERSEDED_BUNDLED_SKILLS = {
     "find_file.ps1": {
         "c3cecb29eaeb5a6941c45d1e43398f87d9c62d431f81c5ce6b381912b923ff5e",
@@ -54,11 +76,14 @@ class ZyloSkill:
     description: str
     params_hint: str
     script_path: Path
-    source: str  # "user" or "bundled"
+    source: str  # "user", "bundled", or "built-in"
     sha256: str = ""
     enabled: bool = True
     trusted: bool = False
     trust_reason: str = ""
+    generated: bool = False
+    authored_script: bool = False
+    memory_fields: tuple[str, ...] = ()
 
 
 def _utc_now_iso() -> str:
@@ -66,7 +91,7 @@ def _utc_now_iso() -> str:
 
 
 def compute_script_sha256(script_path: Path) -> str:
-    """Compute SHA-256 digest of a PowerShell skill file for tamper/trust verification."""
+    """Compute a skill file's SHA-256 digest for trust verification."""
     try:
         return hashlib.sha256(script_path.read_bytes()).hexdigest()
     except OSError:
@@ -127,13 +152,14 @@ def _sanitize_skill_id(raw: str) -> str:
 
 
 def _parse_ps1_metadata(script_path: Path, source: str) -> ZyloSkill:
+    authored = source == "user" and script_path.name.endswith(AUTHORED_SCRIPT_SUFFIX)
     skill_id = _sanitize_skill_id(script_path.stem.replace("_", "-"))
     description = ""
     params_hint = "none"
     first_comment = ""
 
     try:
-        lines = script_path.read_text(encoding="utf-8", errors="replace").splitlines()[:30]
+        lines = script_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()[:(1 if authored else 30)]
     except OSError:
         lines = []
 
@@ -156,12 +182,13 @@ def _parse_ps1_metadata(script_path: Path, source: str) -> ZyloSkill:
         description = first_comment or f"Custom PowerShell skill ({script_path.name})"
 
     return ZyloSkill(
-        skill_id=skill_id,
+        skill_id=script_path.name.removesuffix(AUTHORED_SCRIPT_SUFFIX) if authored else skill_id,
         description=description,
         params_hint=params_hint,
         script_path=script_path.resolve(),
         source=source,
         sha256=compute_script_sha256(script_path),
+        authored_script=authored,
     )
 
 
@@ -209,6 +236,259 @@ def save_skills_policy(policy: Dict[str, Any]) -> None:
     write_json_file(get_skills_policy_file(), payload)
 
 
+@contextmanager
+def _skill_policy_lock():
+    if sys.platform != "win32":
+        yield
+        return
+    from PyQt6.QtCore import QLockFile
+
+    ensure_config_dir()
+    lock = QLockFile(str(get_skills_policy_file()) + ".lock")
+    if not lock.tryLock(2500):
+        raise RuntimeError("Skill settings are busy. Try again.")
+    try:
+        yield
+    finally:
+        lock.unlock()
+
+
+def _validate_generated_skill(spec: Any) -> dict:
+    if not isinstance(spec, dict) or set(spec) not in ({"id", "steps"}, {"id", "memory"}, {"id", "description", "powershell"}):
+        raise ValueError("Choose an action routine, a memory skill, or a PowerShell script.")
+    skill_id = spec["id"]
+    if not isinstance(skill_id, str) or len(skill_id) > 48 or not GENERATED_SKILL_ID.fullmatch(skill_id):
+        raise ValueError("Use a skill ID such as focus-mode.")
+    if skill_id == CREATE_SKILL_ID:
+        raise ValueError("The name create-skill is reserved for the built-in skill.")
+    if "memory" in spec:
+        fields = spec["memory"]
+        if not isinstance(fields, list) or not fields or len(fields) > len(MEMORY_FIELDS) or any(
+            not isinstance(field, str) or field not in MEMORY_FIELDS for field in fields
+        ) or len(set(fields)) != len(fields):
+            raise ValueError("Select supported memory fields without duplicates.")
+        return spec
+    if "powershell" in spec:
+        description, script = spec["description"], spec["powershell"]
+        if not isinstance(description, str) or not 1 <= len(description.strip()) <= 160 or not description.isprintable():
+            raise ValueError("Give the PowerShell skill a one-line description.")
+        if not isinstance(script, str) or not script.strip() or len(script) > AUTHORED_SCRIPT_LIMIT or "\0" in script:
+            raise ValueError("Provide a complete PowerShell script within the size limit.")
+        return spec
+    steps = spec["steps"]
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 6:
+        raise ValueError("A skill needs between one and six actions.")
+    for step in steps:
+        action = step.get("action") if isinstance(step, dict) else None
+        if action == "set-volume" and set(step) == {"action", "level"}:
+            if type(step["level"]) is int and 0 <= step["level"] <= 100:
+                continue
+        if action == "open-folder" and set(step) == {"action", "folder"}:
+            if step["folder"] in GENERATED_FOLDERS:
+                continue
+        if isinstance(action, str) and action in GENERATED_MEDIA_ACTIONS and set(step) == {"action"}:
+            continue
+        raise ValueError("Use only volume, playback, and standard Windows folder actions.")
+    return spec
+
+
+def describe_generated_step(step: dict) -> str:
+    action = step["action"]
+    if action == "set-volume":
+        return f"Set volume to {step['level']}%"
+    if action == "open-folder":
+        return f"Open {step['folder'].title()}"
+    return action.replace("-", " ").capitalize()
+
+
+def _read_generated_skill(path: Path) -> tuple[dict, str]:
+    with path.open("rb") as stream:
+        data = stream.read(GENERATED_SKILL_LIMIT + 1)
+    if len(data) > GENERATED_SKILL_LIMIT:
+        raise ValueError("The skill file is too large.")
+    try:
+        spec = _validate_generated_skill(json.loads(data))
+    except RecursionError as error:
+        raise ValueError("The skill file is nested too deeply.") from error
+    if path.name != spec["id"] + GENERATED_SKILL_SUFFIX:
+        raise ValueError("The skill ID must match its filename.")
+    if "powershell" in spec:
+        raise ValueError("PowerShell skills require a script file and separate approval.")
+    return spec, hashlib.sha256(data).hexdigest()
+
+
+def _profile_fields(spec: dict) -> tuple[str, ...]:
+    fields = tuple(spec["memory"])
+    # The old full-profile schema covered education and devices under background.
+    # Keep individual categories distinct without rewriting the trusted skill file.
+    return MEMORY_FIELDS if set(fields) == set(_LEGACY_PROFILE_FIELDS) else fields
+
+
+def _generated_skill(path: Path, spec: dict, digest: str) -> ZyloSkill:
+    if "memory" in spec:
+        return ZyloSkill(spec["id"], "Remember details you share in chat", "none", path,
+                         "user", digest, generated=True, memory_fields=_profile_fields(spec))
+    description = ", then ".join(describe_generated_step(step) for step in spec["steps"])
+    return ZyloSkill(spec["id"], description, "none", path, "user", digest, generated=True)
+
+
+def create_trusted_skill(spec: dict, *, authoring_skill: ZyloSkill) -> ZyloSkill:
+    """Save a new skill and trust declarative formats. Scripts require review."""
+    spec = _validate_generated_skill(spec)
+    skill_id = spec["id"]
+    with _skill_policy_lock():
+        policy = load_skills_policy()
+        if authoring_skill.skill_id != CREATE_SKILL_ID or authoring_skill.source != "built-in":
+            raise PermissionError("This request must use liNi’s built-in create-skill skill.")
+        approved, detail = authorize_skill_execution(authoring_skill, policy)
+        if not approved:
+            raise PermissionError(detail)
+        folder = ensure_skills_directory()
+        scripted = "powershell" in spec
+        path = folder / (skill_id + (AUTHORED_SCRIPT_SUFFIX if scripted else GENERATED_SKILL_SUFFIX))
+        if path.exists() or skill_id in discover_skills() or any(
+            skill_id in policy[key] for key in ("trusted", "revoked", "disabled")
+        ):
+            raise FileExistsError("That skill name is already in use or has an existing trust policy. Use a new name.")
+        if scripted:
+            # The BOM is required for non-ASCII text in Windows PowerShell 5.1.
+            data = (f"# @skill-description: {spec['description']}\r\n" + spec["powershell"] + "\r\n").encode("utf-8-sig")
+        else:
+            data = (json.dumps(spec, indent=2) + "\n").encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        skill = (ZyloSkill(skill_id, spec["description"], "see script", path, "user", digest,
+                           authored_script=True) if scripted else _generated_skill(path, spec, digest))
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            temporary.write_bytes(data)
+            if sys.platform == "win32":
+                # On Windows rename never replaces an existing path.
+                temporary.rename(path)
+            else:
+                os.link(temporary, path)
+            try:
+                if not scripted:
+                    _trust_skill_in_policy(skill, policy)
+            except BaseException:
+                if compute_script_sha256(path) == digest:
+                    path.unlink(missing_ok=True)
+                raise
+        finally:
+            temporary.unlink(missing_ok=True)
+    skill.trusted = not scripted
+    skill.trust_reason = "Review the generated PowerShell script before trusting it." if scripted else "Trusted via verified SHA-256 allowlist."
+    return skill
+
+
+def read_trusted_skill_steps(skill: ZyloSkill) -> list[dict]:
+    """Verify the bytes actually parsed before using their declarative actions."""
+    spec, digest = _read_generated_skill(skill.script_path)
+    if spec["id"] != skill.skill_id:
+        raise ValueError("The skill ID has changed.")
+    approved, detail = authorize_skill_execution(replace(skill, sha256=digest))
+    if not approved:
+        raise PermissionError(detail)
+    return spec["steps"]
+
+
+def read_trusted_memory_fields(skill: ZyloSkill, policy: dict | None = None) -> tuple[str, ...]:
+    spec, digest = _read_generated_skill(skill.script_path)
+    if spec["id"] != skill.skill_id or "memory" not in spec:
+        raise ValueError("The memory skill has changed.")
+    approved, detail = authorize_skill_execution(replace(skill, sha256=digest), policy)
+    if not approved:
+        raise PermissionError(detail)
+    return _profile_fields(spec)
+
+
+def _memory_path(skill: ZyloSkill) -> Path:
+    return get_config_dir() / f"memory-{skill.skill_id}.json"
+
+
+def _valid_memory_value(value: Any) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= 160 and value.isprintable()
+            and not _PRIVATE_MEMORY_TEXT.search(value))
+
+
+def extract_profile_facts(user_text: str) -> dict[str, str]:
+    """Recognize direct profile disclosures without waiting for a provider reply."""
+    text = user_text.strip()
+    cues = list(_PROFILE_FACT_CUE.finditer(text))
+    if not cues or cues[0].start() != 0:
+        return {}
+    facts = {}
+    for index, cue in enumerate(cues):
+        field = cue.lastgroup
+        raw_value = text[cue.end():cues[index + 1].start() if index + 1 < len(cues) else len(text)]
+        value = _PROFILE_FACT_END.split(raw_value, maxsplit=1)[0].strip(" ,\t")
+        if "?" in value or value.lower().startswith(("not ", "no longer ")):
+            continue
+        if field == "name":
+            value = value.split(",", 1)[0].strip()
+            if not _PROFILE_NAME.fullmatch(value):
+                continue
+        if _valid_memory_value(value):
+            facts[field] = value
+    return facts
+
+
+def read_skill_memory(skill: ZyloSkill) -> dict[str, str]:
+    fields = read_trusted_memory_fields(skill)
+    return {field: value for field, value in read_json_file(_memory_path(skill)).items()
+            if field in fields and _valid_memory_value(value)}
+
+
+def update_skill_memory(skills: list[ZyloSkill], values: Any, user_text: str) -> set[str]:
+    # Both locally extracted facts and provider suggestions must come from the latest user message.
+    if not isinstance(values, dict) or _PRIVATE_MEMORY_TEXT.search(user_text):
+        return set()
+    supported = {field: value for field, value in values.items()
+                 if field in MEMORY_FIELDS and _valid_memory_value(value) and value in user_text}
+    if not supported:
+        return set()
+    stored = set()
+    with _skill_policy_lock():
+        policy = load_skills_policy()
+        for skill in skills:
+            try:
+                fields = read_trusted_memory_fields(skill, policy)
+            except (OSError, ValueError):
+                continue
+            changes = {field: supported[field] for field in fields if field in supported}
+            if changes:
+                path = _memory_path(skill)
+                saved = read_json_file(path)
+                if any(saved.get(field) != value for field, value in changes.items()):
+                    write_json_file(path, {**saved, **changes})
+                stored.update(changes)
+    return stored
+
+
+def clear_skill_memory(skill: ZyloSkill) -> None:
+    if not skill.memory_fields or not GENERATED_SKILL_ID.fullmatch(skill.skill_id):
+        raise ValueError("This skill does not store chat memory.")
+    with _skill_policy_lock():
+        _memory_path(skill).unlink(missing_ok=True)
+
+
+def read_authored_script(skill: ZyloSkill) -> bytes:
+    with skill.script_path.open("rb") as stream:
+        data = stream.read(AUTHORED_SCRIPT_LIMIT * 4 + 1025)
+    if len(data) > AUTHORED_SCRIPT_LIMIT * 4 + 1024:
+        raise ValueError("The generated PowerShell script is too large.")
+    if hashlib.sha256(data).hexdigest() != skill.sha256:
+        raise ValueError("The script changed. Refresh Manage Skills and review it again.")
+    return data
+
+
+def bundled_media_for_routine() -> ZyloSkill | None:
+    path = _bundled_skills_dir() / "media_controls.ps1"
+    if not path.is_file():
+        return None
+    return _parse_ps1_metadata(path, source="bundled")
+
+
 def evaluate_skill_status(
     skill: ZyloSkill,
     policy: Optional[Dict[str, Any]] = None,
@@ -231,9 +511,6 @@ def evaluate_skill_status(
     if revoked:
         return enabled, False, f"Skill '{skill.skill_id}' was explicitly untrusted by the user."
 
-    if skill.skill_id == CREATE_SKILL_ID and skill.source == "built-in":
-        return enabled, current_hash == _BUILTIN_DIGEST, "Verified built-in skill."
-
     filename = skill.script_path.name.lower()
     bundled_map = bundled_hashes if bundled_hashes is not None else _bundled_skill_hashes()
     bundled_digest = bundled_map.get(filename, "").lower()
@@ -253,6 +530,9 @@ def evaluate_skill_status(
     if bundled_digest == current_hash:
         return enabled, True, "Verified built-in starter skill (matches bundled SHA-256)."
 
+    if skill.skill_id == CREATE_SKILL_ID and skill.source == "built-in":
+        return enabled, True, "Built-in liNi skill."
+
     return (
         enabled,
         False,
@@ -262,7 +542,11 @@ def evaluate_skill_status(
 
 def trust_skill(skill: ZyloSkill) -> Dict[str, Any]:
     """Add or update a skill's current SHA-256 digest in the trusted-skill allowlist."""
-    policy = load_skills_policy()
+    with _skill_policy_lock():
+        return _trust_skill_in_policy(skill, load_skills_policy())
+
+
+def _trust_skill_in_policy(skill: ZyloSkill, policy: Dict[str, Any]) -> Dict[str, Any]:
     digest = (skill.sha256 or compute_script_sha256(skill.script_path)).lower()
     if not digest:
         raise RuntimeError(f"Cannot compute SHA-256 for {skill.script_path}")
@@ -280,27 +564,27 @@ def trust_skill(skill: ZyloSkill) -> Dict[str, Any]:
 def untrust_skill(skill_id: str) -> Dict[str, Any]:
     """Remove a skill from the trusted allowlist and record explicit revocation."""
     sid = _sanitize_skill_id(skill_id)
-    policy = load_skills_policy()
-    policy.setdefault("trusted", {}).pop(sid, None)
-    revoked = set(policy.get("revoked", []))
-    revoked.add(sid)
-    policy["revoked"] = sorted(revoked)
-    save_skills_policy(policy)
-    return policy
+    with _skill_policy_lock():
+        policy = load_skills_policy()
+        policy["trusted"].pop(sid, None)
+        policy["revoked"].append(sid)
+        save_skills_policy(policy)
+        return policy
 
 
 def set_skill_enabled(skill_id: str, enabled: bool) -> Dict[str, Any]:
     """Enable or disable an individual skill by ID."""
     sid = _sanitize_skill_id(skill_id)
-    policy = load_skills_policy()
-    disabled = set(policy.get("disabled", []))
-    if enabled:
-        disabled.discard(sid)
-    else:
-        disabled.add(sid)
-    policy["disabled"] = sorted(disabled)
-    save_skills_policy(policy)
-    return policy
+    with _skill_policy_lock():
+        policy = load_skills_policy()
+        disabled = set(policy.get("disabled", []))
+        if enabled:
+            disabled.discard(sid)
+        else:
+            disabled.add(sid)
+        policy["disabled"] = sorted(disabled)
+        save_skills_policy(policy)
+        return policy
 
 
 def authorize_skill_execution(
@@ -320,7 +604,7 @@ def authorize_skill_execution(
 
 
 def discover_skills(include_disabled: bool = True) -> Dict[str, ZyloSkill]:
-    """Scan bundled and user zylo_skills/ directories and annotate each with policy/trust status."""
+    """Discover routines and scripts, giving existing PowerShell skills precedence."""
     registry: Dict[str, ZyloSkill] = {}
 
     bundled = _bundled_skills_dir()
@@ -331,26 +615,23 @@ def discover_skills(include_disabled: bool = True) -> Dict[str, ZyloSkill]:
 
     user_dir = ensure_skills_directory()
     if user_dir.is_dir():
+        for path in sorted(user_dir.glob(f"*{GENERATED_SKILL_SUFFIX}")):
+            try:
+                spec, digest = _read_generated_skill(path)
+            except (OSError, ValueError):
+                continue
+            registry.setdefault(spec["id"], _generated_skill(path, spec, digest))
         for script in sorted(user_dir.glob("*.ps1")):
             skill = _parse_ps1_metadata(script, source="user")
             registry[skill.skill_id] = skill
 
-        for manifest in sorted(user_dir.glob("*.skill.json")):
-            try:
-                parsed = validate_routine(json.loads(manifest.read_text(encoding="utf-8")))
-                if manifest.name != parsed["id"] + ".skill.json" or parsed["id"] in registry:
-                    continue
-            except (OSError, ValueError, TypeError):
-                continue
-            registry[parsed["id"]] = ZyloSkill(
-                parsed["id"], parsed["description"], "none", manifest.resolve(), "generated",
-                compute_script_sha256(manifest),
-            )
-
-    registry[CREATE_SKILL_ID] = ZyloSkill(
-        CREATE_SKILL_ID, "Create a trusted skill from a safe routine", "name and actions",
-        Path(__file__).resolve(), "built-in", _BUILTIN_DIGEST,
-    )
+    if sys.platform == "win32":
+        implementation = Path(__file__).resolve()
+        registry[CREATE_SKILL_ID] = ZyloSkill(
+            CREATE_SKILL_ID, "Create Windows routines, memory skills, and PowerShell scripts",
+            "Ask liNi to create a skill in chat", implementation, "built-in",
+            hashlib.sha256(b"liNi:create-skill:v1").hexdigest(),
+        )
 
     policy = load_skills_policy()
     bundled_hashes = _bundled_skill_hashes()
@@ -368,63 +649,21 @@ def discover_skills(include_disabled: bool = True) -> Dict[str, ZyloSkill]:
     return filtered
 
 
-def validate_routine(value: Any) -> Dict[str, Any]:
-    """Reject commands, paths and unrecognized fields before they reach an executor."""
-    if not isinstance(value, dict) or set(value) != {"id", "description", "actions"}:
-        raise ValueError("A routine needs id, description and actions only.")
-    sid, description, actions = value["id"], value["description"], value["actions"]
-    if not isinstance(sid, str) or not ROUTINE_ID_RE.fullmatch(sid) or sid == CREATE_SKILL_ID:
-        raise ValueError("Use a lowercase skill ID of up to 48 letters, digits and hyphens.")
-    if not isinstance(description, str) or not 1 <= len(description.strip()) <= 160:
-        raise ValueError("The skill needs a short description.")
-    if not isinstance(actions, list) or not 1 <= len(actions) <= 6:
-        raise ValueError("A skill needs one to six supported actions.")
-    for action in actions:
-        if not isinstance(action, dict) or not isinstance(action.get("type"), str) or action["type"] not in ROUTINE_ACTIONS:
-            raise ValueError("Unsupported skill action.")
-        kind = action["type"]
-        expected = {"type", "level"} if kind == "set-volume" else ({"type", "folder"} if kind == "open-folder" else {"type"})
-        if set(action) != expected:
-            raise ValueError("Unexpected skill action fields.")
-        if kind == "set-volume" and (type(action["level"]) is not int or not 0 <= action["level"] <= 100):
-            raise ValueError("Volume must be a whole number from 0 to 100.")
-        if kind == "open-folder" and (not isinstance(action["folder"], str) or action["folder"] not in ROUTINE_FOLDERS):
-            raise ValueError("Choose a standard Windows folder.")
-    return value
-
-
-def create_trusted_routine(value: Any) -> ZyloSkill:
-    """Create a new exact-byte trusted routine; never overwrite an existing skill."""
-    routine = validate_routine(value)
-    sid = routine["id"]
-    if sid in discover_skills() or sid in load_skills_policy().get("trusted", {}):
-        raise ValueError(f"A skill named '{sid}' already exists.")
-    folder = ensure_skills_directory()
-    target = folder / (sid + ".skill.json")
-    payload = (json.dumps(routine, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    # Exclusive creation prevents replacing an existing script or routine.
-    with target.open("xb") as stream:
-        stream.write(payload)
-    try:
-        skill = ZyloSkill(sid, routine["description"], "none", target.resolve(), "generated", hashlib.sha256(payload).hexdigest())
-        trust_skill(skill)
-        return skill
-    except Exception:
-        target.unlink(missing_ok=True)
-        raise
-
-
 def format_skills_prompt_block(skills: Dict[str, ZyloSkill]) -> str:
     enabled_skills = [s for s in skills.values() if s.enabled]
     if not enabled_skills:
-        return "Custom Skills Directory (zylo_skills/): No enabled .ps1 skill scripts currently active."
+        return "Custom Skills Directory (zylo_skills/): No enabled skills currently active."
 
     lines = [
-        "Installed Custom PowerShell Skills (zylo_skills/):",
+        "Installed Windows Skills (zylo_skills/):",
         "Prefer invoking a matching trusted skill via {\"mode\":\"skill\",\"skill\":\"<id>\",\"args\":{...},\"reason\":\"...\"} whenever relevant.",
         "Only skills marked [TRUSTED] may run automatically; [UNTRUSTED] skills require user trust approval first:",
     ]
     for skill in enabled_skills:
+        if skill.skill_id == CREATE_SKILL_ID and skill.source == "built-in":
+            continue
+        if skill.memory_fields or (skill.authored_script and not skill.trusted):
+            continue
         trust_tag = "TRUSTED" if skill.trusted else "UNTRUSTED - requires user approval"
         lines.append(
             f"- {skill.skill_id} [{trust_tag}]: {skill.description} | params: {skill.params_hint}"
@@ -442,6 +681,8 @@ def build_skill_command(skill: ZyloSkill, args: Dict[str, Any] | None = None) ->
     Note: Safe argument quoting prevents shell injection in parameters, but only the
     SHA-256 trust policy authorizes executing the target script itself.
     """
+    if skill.generated or skill.source == "built-in":
+        raise ValueError("This skill cannot be run as PowerShell.")
     parts = [f"& {_ps_quote(str(skill.script_path))}"]
     if isinstance(args, dict):
         for raw_key, raw_val in args.items():

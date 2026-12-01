@@ -80,6 +80,7 @@ from step_desklet.core.skills import (
     clear_skill_history,
     discover_skills,
     ensure_skills_directory,
+    read_authored_script,
     read_skill_history,
     set_skill_enabled,
     trust_skill,
@@ -444,7 +445,7 @@ class SetupDialog(QDialog):
         self.wheel_hex_input.textEdited.connect(self._on_hex_edited)
 
         self.wheel_target_label = QLabel()
-        self.wheel_system_btn = QPushButton("OS Picker.")
+        self.wheel_system_btn = QPushButton("OS Picker…")
         self.wheel_system_btn.clicked.connect(self._open_system_color_dialog)
 
         self.startup_checkbox = QCheckBox("Launch liNi automatically when I sign in to Windows 11")
@@ -477,7 +478,7 @@ class SetupDialog(QDialog):
         memory.addRow("Conversation history", memory_row)
         general_cards = [
             self._studio_card("Profile", profile),
-            self._studio_card("Memory", memory, "Keeps the latest turns on this device. A turn is your message and liNi's reply."),
+            self._studio_card("Memory", memory, "Keeps the latest turns on this device. A turn is your message and liNi’s reply."),
         ]
 
         nvidia = self._studio_form()
@@ -836,12 +837,12 @@ class SetupDialog(QDialog):
         remove = QPushButton("Remove Whisper")
         download.setEnabled(not downloads.running)
         cancel.setEnabled(downloads.running)
-        model_status = self._muted("Downloading." if downloads.running else "")
+        model_status = self._muted("Downloading…" if downloads.running else "")
 
         def start():
             download.setEnabled(False)
             cancel.setEnabled(True)
-            model_status.setText("Downloading missing voice files.")
+            model_status.setText("Downloading missing voice files…")
             downloads.start()
 
         def remove_models():
@@ -937,7 +938,7 @@ class SetupDialog(QDialog):
         heading = QLabel(title)
         heading.setObjectName("StudioCardTitle")
         if help_text:
-            help_icon = QLabel("?")
+            help_icon = QLabel("ⓘ")
             help_icon.setObjectName("StudioInfoIcon")
             help_icon.setAccessibleName(f"About {title.lower()}")
             help_icon.setAccessibleDescription(help_text)
@@ -1106,7 +1107,7 @@ class SetupDialog(QDialog):
         if catalog is None:
             return "No saved app list yet."
         source = "Groq" if catalog.source == "groq" else "Local filter"
-        return f"{len(catalog_names(catalog.apps))} saved apps � {source} � {catalog.updated}"
+        return f"{len(catalog_names(catalog.apps))} saved apps · {source} · {catalog.updated}"
 
     def _app_list_keys(self) -> tuple[str, str]:
         if not self.filter_apps_with_groq.isChecked():
@@ -1496,7 +1497,7 @@ class SkillManagerDialog(QDialog):
         skills_scroll.setWidgetResizable(True)
         skills_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         skills_scroll.setWidget(self._skills_container)
-        layout.addWidget(QLabel("Installed skills:"))
+        layout.addWidget(QLabel("Discovered zylo_skills/ Modules:"))
         layout.addWidget(skills_scroll, 2)
 
         hist_header = QHBoxLayout()
@@ -1559,7 +1560,8 @@ class SkillManagerDialog(QDialog):
                 card_layout.setSpacing(4)
 
                 top_row = QHBoxLayout()
-                enable_cb = QCheckBox(f"{skill.skill_id} ({skill.script_path.name})")
+                origin = "Built-in" if skill.source == "built-in" else skill.script_path.name
+                enable_cb = QCheckBox(f"{skill.skill_id} ({origin})")
                 enable_cb.setChecked(skill.enabled)
                 enable_cb.toggled.connect(lambda checked, sid=skill.skill_id: self._toggle_enabled(sid, checked))
                 top_row.addWidget(enable_cb, 1)
@@ -1571,12 +1573,13 @@ class SkillManagerDialog(QDialog):
                     else "UNTRUSTED"
                 )
                 if not skill.enabled:
-                    badge_text += " � DISABLED"
+                    badge_text += " · DISABLED"
                 badge = QLabel(badge_text)
                 badge.setStyleSheet(f"color: {badge_color}; font-weight: 700; border: none;")
                 top_row.addWidget(badge)
 
-                trust_btn = QPushButton("Untrust" if skill.trusted else "Trust SHA-256")
+                trust_btn = QPushButton("Untrust" if skill.trusted else (
+                    "Review script" if skill.authored_script else "Trust SHA-256"))
                 if skill.trusted:
                     trust_btn.clicked.connect(lambda _=False, sid=skill.skill_id: self._untrust(sid))
                 else:
@@ -1585,8 +1588,9 @@ class SkillManagerDialog(QDialog):
                 card_layout.addLayout(top_row)
 
                 meta = QLabel(
-                    f"{skill.description}\nSHA-256: {skill.sha256[:16]}. � {skill.trust_reason}"
+                    f"{skill.description}\nSHA-256: {skill.sha256[:16]}… · {skill.trust_reason}"
                 )
+                meta.setTextFormat(Qt.TextFormat.PlainText)
                 meta.setWordWrap(True)
                 meta.setStyleSheet("color: #cbd5e1; font-size: 11px; border: none;")
                 card_layout.addWidget(meta)
@@ -1601,9 +1605,9 @@ class SkillManagerDialog(QDialog):
             lines = []
             for entry in history:
                 lines.append(
-                    f"[{entry.get('timestamp', '')}] {entry.get('skill', '?')} � "
-                    f"status={entry.get('status', '?')} exit={entry.get('exitCode', '?')} � "
-                    f"sha256={str(entry.get('sha256', ''))[:10]} � {entry.get('error') or entry.get('reason') or ''}"
+                    f"[{entry.get('timestamp', '')}] {entry.get('skill', '?')} · "
+                    f"status={entry.get('status', '?')} exit={entry.get('exitCode', '?')} · "
+                    f"sha256={str(entry.get('sha256', ''))[:10]} · {entry.get('error') or entry.get('reason') or ''}"
                 )
             self._history_label.setText("\n".join(lines))
 
@@ -1612,7 +1616,32 @@ class SkillManagerDialog(QDialog):
         self._refresh()
 
     def _trust(self, skill) -> None:
-        trust_skill(skill)
+        try:
+            if skill.authored_script:
+                script = read_authored_script(skill).decode("utf-8-sig")
+                review = QDialog(self)
+                review.setWindowTitle(f"Review {skill.skill_id}")
+                review.resize(650, 500)
+                layout = QVBoxLayout(review)
+                note = QLabel("Trust this script to let it run with your Windows permissions when you ask for it.")
+                note.setWordWrap(True)
+                layout.addWidget(note)
+                code = QPlainTextEdit(script)
+                code.setReadOnly(True)
+                layout.addWidget(code)
+                buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+                approve = buttons.addButton("Trust this version", QDialogButtonBox.ButtonRole.AcceptRole)
+                approve.setAutoDefault(False)
+                buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+                buttons.accepted.connect(review.accept)
+                buttons.rejected.connect(review.reject)
+                layout.addWidget(buttons)
+                if review.exec() != QDialog.DialogCode.Accepted:
+                    return
+                read_authored_script(skill)
+            trust_skill(skill)
+        except (OSError, ValueError, RuntimeError) as error:
+            QMessageBox.warning(self, "Skill trust", str(error))
         self._refresh()
 
     def _untrust(self, skill_id: str) -> None:
