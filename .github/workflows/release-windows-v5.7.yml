@@ -29,6 +29,8 @@ jobs:
       - name: Run the Windows test suite and build the installer
         shell: pwsh
         run: |
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
           python -m pip install --disable-pip-version-check -r windows/requirements.txt -c windows/requirements-lock.txt
           if ($LASTEXITCODE -ne 0) { throw 'Runtime dependency installation failed' }
           Push-Location windows
