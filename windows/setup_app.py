@@ -19,6 +19,7 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QTextDocument,
 )
 from PyQt6.QtWidgets import (
     QApplication,
@@ -43,10 +44,12 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QTextBrowser,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
+
 
 from step_desklet.core.config import (
     ACCENTS,
@@ -95,6 +98,12 @@ GROQ_API_KEY_URL = "https://console.groq.com/keys"
 TAVILY_API_KEY_URL = "https://app.tavily.com/home"
 LMSTUDIO_DOCS_URL = "https://lmstudio.ai/docs/app/api"
 
+
+class ReleaseNotesView(QTextBrowser):
+    def loadResource(self, resource_type, name):
+        return None
+
+
 CHECKBOX_STYLE = """
     QCheckBox { spacing: 9px; padding: 3px 0; }
     QCheckBox::indicator {
@@ -139,7 +148,7 @@ SETTINGS_STYLE = """
     }
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #ad9afa; }
     QLineEdit:disabled, QComboBox:disabled { color: #8089a0; }
-    QPlainTextEdit#StudioInstructions {
+    QPlainTextEdit#StudioInstructions, QTextBrowser#ReleaseNotes {
         color: #f5f4fe; background: #141621; border: 1px solid #393d53;
         border-radius: 8px; padding: 7px 10px;
         selection-background-color: #49396f; selection-color: #ffffff;
@@ -740,6 +749,7 @@ class SetupDialog(QDialog):
         from step_desklet.win11.updates import UpdateService
 
         self._updates = updates if updates is not None else UpdateService(self)
+        self._check_notes_on_open = updates is None
         if updates is None:
             self.finished.connect(self._updates.close)
         version = APP_VERSION.removesuffix(".0")
@@ -754,6 +764,17 @@ class SetupDialog(QDialog):
         row.addWidget(self.update_recheck)
         form = self._studio_form()
         form.addRow(row)
+        self.update_notes_title = QLabel()
+        self.update_notes_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.update_notes = ReleaseNotesView()
+        self.update_notes.setObjectName("ReleaseNotes")
+        self.update_notes.setAccessibleName("Release notes")
+        self.update_notes.setOpenLinks(False)
+        self.update_notes.setOpenExternalLinks(False)
+        self.update_notes.setFixedHeight(190)
+        self._shown_release_notes = None
+        form.addRow(self.update_notes_title)
+        form.addRow(self.update_notes)
         self._updates.changed.connect(self._refresh_update_status)
         self._refresh_update_status()
         return [self._studio_card(f"Installed version {version}", form)]
@@ -761,6 +782,17 @@ class SetupDialog(QDialog):
     def _refresh_update_status(self):
         self.update_status.setText(self._updates.status)
         self.update_recheck.setEnabled(not self._updates.busy)
+        release = self._updates.release_notes
+        self.update_notes_title.setVisible(release is not None)
+        self.update_notes.setVisible(release is not None)
+        if release is not None and release != self._shown_release_notes:
+            self.update_notes_title.setText(f"Release notes for liNi {release.label}")
+            features = QTextDocument.MarkdownFeature
+            self.update_notes.document().setMarkdown(
+                release.notes or "No release notes were provided.",
+                features.MarkdownDialectGitHub | features.MarkdownNoHTML,
+            )
+        self._shown_release_notes = release
 
     def _voice_cards(self, current, voice):
         from PyQt6.QtGui import QKeySequence
@@ -1040,6 +1072,7 @@ class SetupDialog(QDialog):
 
         navigation.addStretch(1)
         self._navigation_buttons.idClicked.connect(self._settings_pages.setCurrentIndex)
+        self._settings_pages.currentChanged.connect(self._check_release_notes_on_open)
         self._select_section("General")
 
         footer = QFrame()
@@ -1083,6 +1116,11 @@ class SetupDialog(QDialog):
                 scroll.widget().layout().activate()
             field.setFocus()
             scroll.ensureWidgetVisible(field)
+
+    def _check_release_notes_on_open(self, index):
+        if self._check_notes_on_open and index == self._section_indices["Updates"]:
+            self._check_notes_on_open = False
+            self._updates.check()
 
 
     def accept(self):

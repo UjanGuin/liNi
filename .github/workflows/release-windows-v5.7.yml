@@ -1,0 +1,113 @@
+name: Publish liNi 5.7 for Windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-windows-v5.7.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-v5.7-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Run the Windows test suite and build the installer
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check -r windows/requirements.txt -c windows/requirements-lock.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Runtime dependency installation failed' }
+          Push-Location windows
+          try {
+            python -m unittest discover -s tests -v
+            if ($LASTEXITCODE -ne 0) { throw 'Windows test suite failed' }
+          } finally { Pop-Location }
+          $appVersion = & python -B -c "import runpy; print(runpy.run_path('windows/step_desklet/core/version.py')['APP_VERSION'])"
+          if ($LASTEXITCODE -ne 0 -or $appVersion -ne '5.7') {
+            throw "Unexpected application version: $appVersion"
+          }
+          & ./windows/packaging/Build-WindowsInstaller.ps1 -Python python -OutputDirectory "$env:RUNNER_TEMP\lini-build"
+          if (!$?) { throw 'Windows installer build failed' }
+          $installer = Join-Path $env:RUNNER_TEMP 'lini-build\liNi-Setup-Windows-x64.exe'
+          $fileVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installer).FileVersion
+          if ($fileVersion -ne '5.7.0.0') { throw "Unexpected installer file version: $fileVersion" }
+      - name: Sign, verify, and publish the installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Write-Host 'Starting signed Windows release'
+          $tag = 'windows-v5.7'
+          $installer = Join-Path $env:RUNNER_TEMP 'lini-build\liNi-Setup-Windows-x64.exe'
+          if ((Get-Item -LiteralPath $installer).VersionInfo.FileVersion -ne '5.7.0.0') {
+            throw 'Unexpected installer version'
+          }
+          Write-Host 'Locating Windows SDK signing tool'
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signtool = Get-ChildItem -LiteralPath $sdk -Filter signtool.exe -Recurse -ErrorAction Stop |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (!$signtool) { throw 'Windows SDK signing tool was not found' }
+          Write-Host 'Generating a self-signed publisher certificate'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Ujan Guin, O=liNi' `
+            -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 `
+            -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(3)
+          if (!$cert) { throw 'Could not generate the signing certificate' }
+          Write-Host 'Signing the Windows installer'
+          & $signtool sign /sha1 $cert.Thumbprint /s My /fd SHA256 $installer
+          if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing failed' }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          # The generated certificate is intentionally not in a trusted root store.
+          # UntrustedRoot/NotTrusted is expected on a fresh machine; HashMismatch is not.
+          if (!$signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or
+              $signature.Status -in @('NotSigned', 'HashMismatch')) {
+            throw "Signed installer failed validation: $($signature.Status)"
+          }
+          Write-Host "Signed installer status: $($signature.Status)"
+          $digest = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksums = Join-Path $env:RUNNER_TEMP 'lini-build\SHA256SUMS.txt'
+          "$digest  liNi-Setup-Windows-x64.exe" | Set-Content -LiteralPath $checksums -Encoding ascii
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { throw '5.7 release already exists. Do not replace a published asset.' }
+          Write-Host 'Creating and checking the release assets'
+          gh release create $tag $installer $checksums 'windows/zylo_skills/user-info.skill.json' --repo $env:GITHUB_REPOSITORY `
+            --target $env:GITHUB_SHA --title 'liNi 5.7 for Windows' `
+            --notes-file windows/RELEASE-NOTES-5.7.md --draft
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the draft release' }
+          $download = Join-Path $env:RUNNER_TEMP 'lini-v57-verify'
+          New-Item -ItemType Directory -Path $download | Out-Null
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir $download `
+            --pattern 'liNi-Setup-Windows-x64.exe' --pattern 'SHA256SUMS.txt' --pattern 'user-info.skill.json'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify the uploaded assets' }
+          $downloadedInstaller = Join-Path $download 'liNi-Setup-Windows-x64.exe'
+          $uploaded = (Get-FileHash -LiteralPath $downloadedInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+          $publishedChecksum = (Get-Content -LiteralPath (Join-Path $download 'SHA256SUMS.txt') -Raw).Trim()
+          $expectedChecksum = "$digest  liNi-Setup-Windows-x64.exe"
+          if ($uploaded -ne $digest -or $publishedChecksum -ne $expectedChecksum) {
+            throw 'Uploaded installer or checksum failed verification'
+          }
+          $uploadedVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($downloadedInstaller).FileVersion
+          if ($uploadedVersion -ne '5.7.0.0') { throw "Uploaded installer has unexpected file version: $uploadedVersion" }
+          $skillDigest = (Get-FileHash -LiteralPath 'windows/zylo_skills/user-info.skill.json').Hash
+          $uploadedSkill = (Get-FileHash -LiteralPath (Join-Path $download 'user-info.skill.json')).Hash
+          if ($skillDigest -ne $uploadedSkill) { throw 'Uploaded skill failed checksum verification' }
+          $assetNames = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets --jq '[.assets[].name] | sort | join(",")'
+          if ($LASTEXITCODE -ne 0 -or $assetNames -ne 'SHA256SUMS.txt,liNi-Setup-Windows-x64.exe,user-info.skill.json') {
+            throw "Unexpected uploaded release assets: $assetNames"
+          }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw 'Could not publish the verified release' }

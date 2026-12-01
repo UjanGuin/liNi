@@ -210,6 +210,40 @@ class WindowsFileLookupTests(unittest.TestCase):
         self.check_route("open study-notes", 2, opens=True, filename="study-notes.json",
                          confirmation="2nd one", selected=1, expected_query="study-notes")
 
+    def test_containing_folder_uses_the_selected_file_and_survives_a_new_worker(self):
+        with TemporaryDirectory() as workspace:
+            paths = [Path(workspace, name, "notes.txt") for name in ("First", "Second")]
+            for path in paths:
+                path.parent.mkdir()
+                path.touch()
+            client = Mock()
+            first = worker_mod.StepAIWorker(api_key="", client=client, initial_working_dir=workspace)
+            first.pending_file_matches = tuple(map(str, paths))
+            self.assertIn("Which file's folder", first.process_request_sync("Open the file's containing folder"))
+            second = worker_mod.StepAIWorker(api_key="", client=client, initial_working_dir=workspace)
+            second.pending_file_matches = first.pending_file_matches
+            second.open_matching_folder = first.open_matching_folder
+            second.launch_item = Mock(return_value=worker_mod.LaunchOutcome.STARTED)
+            self.assertIn("Started opening Second", second.process_request_sync("2nd one"))
+            second.launch_item.assert_called_once_with(str(paths[1].parent))
+            second.launch_item.reset_mock()
+            self.assertIn("Started opening Second", second.process_request_sync("Open its containing folder"))
+            second.launch_item.assert_called_once_with(str(paths[1].parent))
+            second.launch_item.reset_mock()
+            self.assertIn("Started opening First", second.process_request_sync(f'Open the folder containing "{paths[0]}"'))
+            second.launch_item.assert_called_once_with(str(paths[0].parent))
+            client.complete.assert_not_called()
+
+    def test_terminal_records_shell_command_stdout_stderr_and_exit_code(self):
+        worker = worker_mod.StepAIWorker(api_key="", client=Mock())
+        events = []
+        worker.terminal_output = events.append
+        result = {"stdout": "sample output", "stderr": "sample error", "status": "failed", "exit_code": 3}
+        with patch.object(worker, "_run_popen_cancellable", return_value=result):
+            self.assertIs(worker._run_windows_powershell("Write-Output 'sample output'"), result)
+        self.assertIn("> Write-Output 'sample output'", events[0])
+        self.assertEqual(events[1], "sample output\nsample error\n[Exit code 3 | failed]\n")
+
     def test_explicit_file_prompt_without_an_extension(self):
         self.check_route("open the file mayarkhela", 1, opens=True, filename="Mayar Khela.pdf",
                          confirmation="Yes", expected_query="mayarkhela")

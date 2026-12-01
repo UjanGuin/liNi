@@ -18,8 +18,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("liNi Desktop Assistant Setup")]
 [assembly: AssemblyProduct("liNi Desktop Assistant")]
-[assembly: AssemblyVersion("5.1.7.11")]
-[assembly: AssemblyFileVersion("5.1.7.11")]
+[assembly: AssemblyVersion("5.7.0.0")]
+[assembly: AssemblyFileVersion("5.7.0.0")]
 
 internal sealed class ZyloSetup : Form
 {
@@ -53,7 +53,7 @@ internal sealed class ZyloSetup : Form
 
     private ZyloSetup()
     {
-        Text = "liNi 5.1.7.11 Setup";
+        Text = "liNi 5.7 Setup";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(520, 390);
@@ -65,7 +65,7 @@ internal sealed class ZyloSetup : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(new Label { Text = "Install liNi 5.1.7.11 · Voice and Chats", AutoSize = true, Font = new Font("Segoe UI", 17, FontStyle.Bold) }, 0, 0);
+        layout.Controls.Add(new Label { Text = "Install liNi 5.7 · Voice and Chats", AutoSize = true, Font = new Font("Segoe UI", 17, FontStyle.Bold) }, 0, 0);
         layout.Controls.Add(new Label {
             Text = "Adds liNi Chats to Windows Search and Voice to Settings.",
             AutoSize = true, MaximumSize = new Size(510, 0), Margin = new Padding(3, 8, 3, 12)
@@ -114,7 +114,7 @@ internal sealed class ZyloSetup : Form
         {
             CreateShortcut(appPath, Environment.GetFolderPath(Environment.SpecialFolder.Programs));
             CreateShortcut(appPath, Environment.GetFolderPath(Environment.SpecialFolder.Programs), true);
-            status.Text = "liNi 5.1.7.11 installed. Search Windows for liNi Chats.";
+            status.Text = "liNi 5.7 installed. Search Windows for liNi Chats.";
         }
         catch (Exception ex)
         {

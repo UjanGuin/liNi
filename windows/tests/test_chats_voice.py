@@ -317,6 +317,39 @@ class VoiceAndChatsTests(unittest.TestCase):
             desklet._request.outcome.emit("response", "Typed answer.")
             self.assertTrue(desklet._autoclear_timer.isActive())
 
+    def test_command_log_shows_live_output_for_the_selected_chat(self):
+        from PyQt6.QtWidgets import QToolButton
+
+        from step_desklet.win11.chat_window import ChatsWindow
+        from step_desklet.win11.desklet import ZyloDeskletWindow
+
+        profile = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"APPDATA": profile, "LOCALAPPDATA": profile}))
+        desklet = ZyloDeskletWindow()
+        self.addCleanup(desklet.close)
+        desklet.chat_store = ChatStore()
+        window = ChatsWindow(desklet)
+        self.addCleanup(window.close)
+        window.workspace.motion_enabled = False
+        window.show()
+        button = next(button for button in window.findChildren(QToolButton)
+                      if button.accessibleName() == "Open command log")
+        button.click()
+        self.assertTrue(window._terminal_view.isReadOnly())
+        self.assertEqual(window._terminal_view.toPlainText(), "")
+        with patch("step_desklet.win11.request_process.DeskletRequest.start_request"):
+            self.assertTrue(window._submit_chat("Show sample output"))
+            chat = desklet._chat_turn[0]
+            desklet._request.terminal_output.emit("PS C:\\> Write-Output 'sample'")
+            desklet._request.terminal_output.emit("sample\n[Exit code 0 | completed]\n")
+            self.assertIn("Write-Output", window._terminal_view.toPlainText())
+            self.assertIn("[Exit code 0 | completed]", window._terminal_view.toPlainText())
+            desklet._request.outcome.emit("response", "Displayed sample.")
+        window._select(None)
+        self.assertEqual(window._terminal_view.toPlainText(), "")
+        window._select(chat)
+        self.assertIn("sample", window._terminal_view.toPlainText())
+
     def test_markdown_tables_render_as_tables_in_chats_and_the_desklet(self):
         from PyQt6.QtGui import QTextDocument, QTextTable
 

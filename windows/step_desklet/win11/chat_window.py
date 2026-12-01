@@ -17,7 +17,7 @@ from PyQt6.QtGui import (
     QTextBlockFormat, QTextCharFormat, QTextDocument,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+    QApplication, QComboBox, QDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QSplitter, QStackedWidget,
     QTextBrowser, QToolButton, QVBoxLayout, QWidget,
 )
@@ -487,6 +487,8 @@ class ChatsWindow(QMainWindow):
         self.desklet = desklet
         self.store = desklet.chat_store
         self._chat_id = self.store.active()
+        self._terminal_dialog = None
+        self._terminal_chat = None
         self.setWindowTitle("liNi Chats")
         self.setWindowIcon(zylo_app_icon())
         self.resize(1160, 780)
@@ -572,6 +574,7 @@ class ChatsWindow(QMainWindow):
         desklet.chat_changed.connect(self.refresh)
         desklet.chat_status.connect(self._status)
         desklet.chat_preview.connect(self._preview)
+        desklet.chat_terminal.connect(self._append_terminal)
         desklet.chat_finished.connect(self._finished)
         desklet.provider_changed.connect(lambda _: self.refresh_providers())
         desklet.theme_changed.connect(self._sync_theme)
@@ -637,6 +640,9 @@ class ChatsWindow(QMainWindow):
         self.header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.header.setTextFormat(Qt.TextFormat.PlainText)
         row.addWidget(self.header, 1)
+        terminal = self._button("terminal", "Open command log")
+        terminal.clicked.connect(self._show_terminal)
+        row.addWidget(terminal)
         self.chat_menu = self._button("more", "Conversation options")
         menu = QMenu(self.chat_menu)
         self.rename = menu.addAction("Rename chat", self._rename)
@@ -645,6 +651,42 @@ class ChatsWindow(QMainWindow):
         self.chat_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         row.addWidget(self.chat_menu)
         return header
+
+    def _show_terminal(self):
+        if self._terminal_dialog is None:
+            dialog = self._terminal_dialog = QDialog(self, Qt.WindowType.Tool)
+            dialog.setWindowTitle("liNi Command Log")
+            dialog.setWindowIcon(zylo_app_icon())
+            dialog.resize(620, 320)
+            dialog.setMinimumSize(360, 180)
+            dialog.setStyleSheet("QDialog, QPlainTextEdit { background: #000000; color: #ffffff; }")
+            layout = QVBoxLayout(dialog)
+            layout.setContentsMargins(0, 0, 0, 0)
+            view = self._terminal_view = QPlainTextEdit(dialog)
+            view.setAccessibleName("Command log")
+            view.setPlaceholderText("No commands run in this chat yet.")
+            view.setFont(QFont("Consolas", 10))
+            view.setReadOnly(True)
+            view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            view.setMaximumBlockCount(3000)
+            view.setFrameShape(QFrame.Shape.NoFrame)
+            layout.addWidget(view)
+        self._load_terminal_chat()
+        self._terminal_dialog.show()
+        self._terminal_dialog.raise_()
+        self._terminal_dialog.activateWindow()
+
+    def _load_terminal_chat(self):
+        self._terminal_chat = self._chat_id
+        self._terminal_view.setPlainText("\n".join(self.desklet.terminal_history(self._chat_id)))
+        self._terminal_view.moveCursor(QTextCursor.MoveOperation.End)
+
+    def _append_terminal(self, chat, text):
+        if self._terminal_dialog is not None and self._terminal_dialog.isVisible() and chat == self._chat_id:
+            if chat == self._terminal_chat:
+                self._terminal_view.appendPlainText(text)
+            else:
+                self._load_terminal_chat()
 
     def _toggle_sidebar(self, expanded):
         label = "Collapse conversations" if expanded else "Expand conversations"
@@ -1111,6 +1153,8 @@ class ChatsWindow(QMainWindow):
         title = self.store.title(self._chat_id)
         if title is None:
             self._chat_id = None
+        if self._terminal_dialog is not None and self._terminal_dialog.isVisible() and self._terminal_chat != self._chat_id:
+            self._load_terminal_chat()
         title = title or "New chat"
         self.header.setText(title)
         self.header.setToolTip(title)

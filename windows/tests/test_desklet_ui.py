@@ -60,9 +60,13 @@ class DeskletUiTests(unittest.TestCase):
 
         self.app.processEvents()
         before = (self.desklet.size(), self.desklet.title_label.geometry(), self.desklet.input_shell.geometry())
-        service.available = Release((99, 2, 0), "https://github.com", 10, "a" * 64)
+        service.available = Release((99, 2, 0), "https://github.com", 10, "a" * 64, "## Fixes\n\n- File opening")
+        service.release_notes = service.available
         service.changed.emit()
         self.app.processEvents()
+        dialog._select_section("Updates")
+        self.assertIn("99.2", dialog.update_notes_title.text())
+        self.assertIn("File opening", dialog.update_notes.toPlainText())
         self.assertTrue(button.isVisible())
         self.assertGreater(button.x(), self.desklet.title_label.geometry().right())
         self.assertEqual(

@@ -43,6 +43,27 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(release.version, (4, 2, 0))
             self.assertIsNone(latest_windows_update([windows_release("windows-v4.1")]))
 
+    def test_notes_follow_the_installable_update_or_current_release(self):
+        releases = [
+            windows_release("windows-v5.2", body="  ## New release  "),
+            windows_release("windows-v5.1", body="Installed release"),
+            windows_release("windows-v5.3", body="Draft notes", draft=True),
+        ]
+        with (
+            patch("step_desklet.win11.updates.APP_VERSION", "5.1.0"),
+            patch.object(UpdateService, "_get", side_effect=lambda _, read, finish: (
+                read(json.dumps(releases).encode()), finish(True),
+            )),
+        ):
+            service = UpdateService()
+            service.check()
+            self.assertEqual(service.release_notes.notes, "## New release")
+            self.assertIs(service.release_notes, service.available)
+            releases.pop(0)
+            service.check()
+            self.assertIsNone(service.available)
+            self.assertEqual(service.release_notes.notes, "Installed release")
+
     @unittest.skipUnless(os.name == "nt", "Windows installer launch and Internet zone")
     def test_recheck_downloads_verifies_and_asks_before_launching(self):
         with TemporaryDirectory() as root:

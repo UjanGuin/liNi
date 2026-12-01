@@ -1013,6 +1013,14 @@ FILE_CHOICE_RE = re.compile(
     r"(?:(?P<number>[0-9]+)(?:st|nd|rd|th)?|(?P<word>" + "|".join(FILE_CHOICE_WORDS) + r"))"
     r"(?:\s+(?:one|option|file|match))?(?:,?\s+please)?"
 )
+OPEN_PARENT_FOLDER_RE = re.compile(
+    r"^\s*(?:(?:please|(?:can|could|would) you)\s+)*open\s+(?:the\s+)?"
+    r"(?:containing\s+folder(?:\s+(?:of|for)\s+(?P<after>.+?))?"
+    r"|folder\s+containing\s+(?P<contains>.+?)"
+    r"|(?P<before>.+?)(?:['’]s|s')\s+containing\s+folder"
+    r"|(?:its|(?:(?:this|that)\s+)?file(?:['’]?s)?)\s+containing\s+folder)"
+    r"(?:,?\s+please)?[.!?]?\s*$", re.IGNORECASE,
+)
 WINDOWS_COMPOUND_OPEN_RE = re.compile(
     r"\b(?:and|then)\s+(?:then\s+)?(?:open|launch|read|summari[sz]e|copy|move|delete|send|edit|search)\b",
     re.IGNORECASE,
@@ -1075,7 +1083,10 @@ class StepAIWorker(QObject):
         super().__init__()
         self.client = client or NIMChatClient(api_key=api_key, api_url=api_url)
         self.launch_item: Callable[..., LaunchOutcome] | None = None
+        self.terminal_output: Callable[[str], None] | None = None
         self.pending_file_matches: tuple[str, ...] = ()
+        self.open_matching_folder = False
+        self.last_file_path = ""
         self.model = model or DEFAULT_NIM_MODEL
         self.sudo_password = (sudo_password or "").rstrip("\n")
         self.current_working_dir = self._resolve_directory(initial_working_dir or "/", "/")
@@ -1155,6 +1166,11 @@ class StepAIWorker(QObject):
     ) -> str | AdminToolRequest:
         persisted = self._load_conversation() if self.conversation_path else self.messages[1:]
         self._history_before_turn = list(persisted)
+        if IS_WINDOWS and (folder_request := OPEN_PARENT_FOLDER_RE.fullmatch(user_text or "")):
+            target = folder_request["after"] or folder_request["contains"] or folder_request["before"] or ""
+            reply = self._handle_containing_folder(target, status_callback)
+            self._remember_turn(user_text, "Handled the containing-folder request locally.")
+            return reply
         if IS_WINDOWS and self.pending_file_matches:
             reply = self._confirm_file_match(user_text, status_callback)
             if reply is not None:
@@ -1808,6 +1824,7 @@ class StepAIWorker(QObject):
     def _handle_file_lookup(
         self, skill: ZyloSkill | None, target: str,
         status_callback: Optional[Callable[[str], None]], *, open_file: bool, silent_no_match: bool = False,
+        open_parent: bool = False,
     ) -> str | None:
         if not target:
             return "Enter the name of the file you want to find."
@@ -1815,7 +1832,11 @@ class StepAIWorker(QObject):
             path = self._resolve_directory(target, self.current_working_dir)
             if not os.path.exists(path):
                 return f"That path does not exist: {path}"
+            if open_parent:
+                return self._open_file_match(path, status_callback, open_parent=True)
             if open_file:
+                if os.path.isfile(path):
+                    return self._open_file_match(path, status_callback)
                 return self._open_verified_path(path, status_callback)
             if os.path.isfile(path):
                 return self._offer_file_matches(os.path.basename(path), [path], exact=True)
@@ -1850,25 +1871,62 @@ class StepAIWorker(QObject):
                 return f"I couldn't find {target} in the folders I could read. Some folders were unavailable."
             return f"I couldn't find {target} within the depth limits of your registered Windows folders."
         exact = [path for path in paths if os.path.basename(path).lower() == target.lower()]
-        if exact and count == 1 and len(paths) == 1 and open_file:
-            return self._open_verified_path(exact[0], status_callback)
-        return self._offer_file_matches(target, exact or paths, exact=bool(exact))
+        if exact and count == 1 and len(paths) == 1 and (open_file or open_parent):
+            return self._open_file_match(exact[0], status_callback, open_parent=open_parent)
+        return self._offer_file_matches(target, exact or paths, exact=bool(exact), open_parent=open_parent)
 
-    def _offer_file_matches(self, target: str, paths: list[str], *, exact: bool) -> str:
+    def _handle_containing_folder(self, target: str, status_callback) -> str:
+        if named_file := WINDOWS_NAMED_FILE_RE.fullmatch(target):
+            target = named_file[1]
+        target = self._normalize_open_target_text(target)
+        pending = self.pending_file_matches
+        if target and target.lower() not in {"it", "this file", "that file", "the file", "file"}:
+            if pending and FILE_CHOICE_RE.fullmatch(target.lower()):
+                self.open_matching_folder = True
+                return self._confirm_file_match(target, status_callback)
+            self.pending_file_matches = ()
+            self.open_matching_folder = False
+            self.last_file_path = ""
+            return self._handle_file_lookup(
+                discover_skills().get(FIND_FILE_SKILL), target, status_callback, open_file=False, open_parent=True,
+            )
+        if self.last_file_path:
+            return self._open_file_match(self.last_file_path, status_callback, open_parent=True)
+        if len(pending) == 1:
+            self.pending_file_matches = ()
+            self.open_matching_folder = False
+            return self._open_file_match(pending[0], status_callback, open_parent=True)
+        if pending:
+            self.open_matching_folder = True
+            return f"Which file's folder should I open? Reply with a number from 1 to {len(pending)}, or No."
+        return "Tell me which file's containing folder to open."
+
+    def _open_file_match(self, path: str, status_callback, *, open_parent: bool = False) -> str:
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            return "That file is no longer available. Search for it again."
+        self.last_file_path = path
+        target = os.path.dirname(path) if open_parent else path
+        return self._open_verified_path(target, status_callback)
+
+    def _offer_file_matches(self, target: str, paths: list[str], *, exact: bool, open_parent: bool = False) -> str:
         self.pending_file_matches = tuple(paths[:5])
+        self.open_matching_folder = open_parent
+        self.last_file_path = ""
+        action = "open its containing folder" if open_parent else "open it"
         if len(self.pending_file_matches) == 1:
             path = self.pending_file_matches[0]
             name = os.path.basename(path)
             heading = f"Found {name}." if exact else f"Did you mean {name}?"
-            return f"{heading}\n{os.path.dirname(path)}\nReply Yes to open it, or No."
+            return f"{heading}\n{os.path.dirname(path)}\nReply Yes to {action}, or No."
         heading = f"Found multiple matches for {target}." if exact else f"No exact match for {target}. Did you mean one of these?"
         choices = "\n".join(f"{index}. {path}" for index, path in enumerate(self.pending_file_matches, 1))
-        return f"{heading}\n{choices}\nReply with the number to open it, or No."
+        return f"{heading}\n{choices}\nReply with the number to {action}, or No."
 
     def _confirm_file_match(
         self, user_text: str, status_callback: Optional[Callable[[str], None]],
     ) -> str | None:
         pending, self.pending_file_matches = self.pending_file_matches, ()
+        open_parent, self.open_matching_folder = self.open_matching_folder, False
         reply = user_text.strip().rstrip(".!?").lower()
         if reply in {"no", "no thanks", "no, thanks", "cancel", "never mind", "nevermind"}:
             return "File opening cancelled."
@@ -1884,17 +1942,16 @@ class StepAIWorker(QObject):
             return None
         if not 1 <= index <= len(pending):
             self.pending_file_matches = pending
+            self.open_matching_folder = open_parent
             return f"Choose a filename by replying with a number from 1 to {len(pending)}, or No."
         path = pending[index - 1]
         if len(pending) > 1:
             self.pending_file_matches = pending
-        if not os.path.isabs(path) or not os.path.isfile(path):
-            if len(pending) > 1:
-                return "That file is no longer available. Choose another number or search again."
-            return "That file is no longer available. Search for it again."
-        result = self._open_verified_path(path, status_callback)
+            self.open_matching_folder = open_parent
+        result = self._open_file_match(path, status_callback, open_parent=open_parent)
         if len(pending) > 1:
-            return f"{result}\nReply with another number to open a different match, or No to close the list."
+            action = "open another containing folder" if open_parent else "open a different match"
+            return f"{result}\nReply with another number to {action}, or No to close the list."
         return result
 
     def _open_verified_path(
@@ -1913,7 +1970,29 @@ class StepAIWorker(QObject):
         return self._launch_message(name, outcome)
 
     def _launch_item(self, target: str, **options) -> LaunchOutcome:
-        return (self.launch_item or open_windows_item)(target, **options)
+        self._write_terminal(f"Windows> Open {target}")
+        try:
+            outcome = (self.launch_item or open_windows_item)(target, **options)
+        except OSError as error:
+            self._write_terminal(f"{error}\n")
+            raise
+        self._write_terminal(self._launch_message(os.path.basename(target) or target, outcome) + "\n")
+        return outcome
+
+    def _write_terminal(self, text: str) -> None:
+        if self.terminal_output:
+            self.terminal_output(text)
+
+    def _write_terminal_result(self, result: Dict[str, Any]) -> None:
+        if self.terminal_output is None:
+            return
+        lines = []
+        for key in ("stdout", "stderr"):
+            output = str(result.get(key) or "").rstrip()
+            if output:
+                lines.append(output[:12000] + ("\n[Output truncated]" if len(output) > 12000 else ""))
+        lines.append(f"[Exit code {result.get('exit_code', -1)} | {result.get('status', 'unknown')}]\n")
+        self.terminal_output("\n".join(lines))
 
     @staticmethod
     def _launch_message(name: str, outcome: LaunchOutcome) -> str:
@@ -2903,7 +2982,8 @@ class StepAIWorker(QObject):
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-        return self._run_popen_cancellable(
+        self._write_terminal(f"PS {self.current_working_dir}> {command[:12000]}")
+        result = self._run_popen_cancellable(
             [
                 ps_exe,
                 "-NoProfile",
@@ -2920,13 +3000,18 @@ class StepAIWorker(QObject):
             errors="replace",
             creationflags=creation_flags,
         )
+        self._write_terminal_result(result)
+        return result
 
     def _run_command(self, command: str, timeout: float = 120.0) -> Dict[str, Any]:
         normalized_command = self._normalize_open_command(command)
 
+        working_dir = self.current_working_dir
         cd_result = self._handle_cd_command(normalized_command.strip())
         if cd_result is not None:
             cd_result["command"] = normalized_command
+            self._write_terminal(f"PS {working_dir}> {normalized_command[:12000]}")
+            self._write_terminal_result(cd_result)
             return cd_result
 
         if IS_WINDOWS:

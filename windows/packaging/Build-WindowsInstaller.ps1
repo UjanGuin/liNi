@@ -11,10 +11,11 @@ if (-not $OutputDirectory) {
 $output = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $installer = Join-Path $output.FullName "liNi-Setup-Windows-x64.exe"
 $appVersion = & $Python -B -c "import runpy, sys; print(runpy.run_path(sys.argv[1])['APP_VERSION'])" (Join-Path $project "step_desklet/core/version.py")
-if ($LASTEXITCODE -ne 0 -or $appVersion -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+if ($LASTEXITCODE -ne 0 -or $appVersion -notmatch '^\d+(?:\.\d+){1,3}$') {
     throw "Could not read the liNi application version."
 }
-$expectedInstallerVersion = if ($appVersion.Split('.').Count -eq 3) { "$appVersion.0" } else { $appVersion }
+$versionParts = $appVersion.Split('.') + @('0', '0', '0', '0')
+$expectedInstallerVersion = $versionParts[0..3] -join '.'
 $compiler = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
     throw "The 64-bit .NET Framework C# compiler is required."

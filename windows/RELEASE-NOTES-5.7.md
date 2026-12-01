@@ -1,0 +1,4 @@
+- Chats has a top-right terminal icon that opens a black-and-white command log with output, errors, and exit codes.
+- liNi can open a file’s containing folder in Explorer, including after a numbered file selection.
+- File selection recognizes replies such as “2nd one” and keeps the match list available for follow-up choices.
+- Setup → Updates displays GitHub release notes.

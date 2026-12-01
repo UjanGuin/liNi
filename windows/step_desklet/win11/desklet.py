@@ -2,6 +2,7 @@
 
 import os
 import math
+from collections import deque
 from typing import Optional
 
 from dotenv import dotenv_values
@@ -223,6 +224,7 @@ class ZyloDeskletWindow(QWidget):
     chat_changed = pyqtSignal()
     chat_status = pyqtSignal(str)
     chat_preview = pyqtSignal(str, str)
+    chat_terminal = pyqtSignal(object, str)
     chat_finished = pyqtSignal(str, str)
     provider_changed = pyqtSignal(str)
     lock_changed = pyqtSignal(bool)
@@ -254,6 +256,8 @@ class ZyloDeskletWindow(QWidget):
 
         self._request: Optional[DeskletRequest] = None
         self._file_matches: tuple[str, ...] = ()
+        self._file_context: dict = {}
+        self._terminal_log = deque(maxlen=100)
         self.chat_store = None
         self._chat_turn = None
         self._file_match_chat = None
@@ -726,6 +730,7 @@ class ZyloDeskletWindow(QWidget):
 
     def _cancel_request(self) -> None:
         self._file_matches = ()
+        self._file_context = {}
         self._finish_chat("", "cancelled")
         request, self._request = self._request, None
         if request is not None:
@@ -801,6 +806,7 @@ class ZyloDeskletWindow(QWidget):
             history = self.chat_store.history(chat, max_history_messages)
             if chat != self._file_match_chat:
                 self._file_matches = ()
+                self._file_context = {}
             conv_path = None
             self.chat_changed.emit()
         worker_options = {
@@ -814,17 +820,30 @@ class ZyloDeskletWindow(QWidget):
         self._request = request
         request.status.connect(self._on_worker_status)
         request.preview.connect(self.chat_preview.emit)
+        request.terminal_output.connect(self._record_terminal)
         request.outcome.connect(self._on_request_outcome)
         file_matches, self._file_matches = self._file_matches, ()
+        file_context, self._file_context = self._file_context, {}
         request.start_request({
             "prompt": prompt,
             "file_matches": file_matches,
+            "file_context": file_context,
             "options": worker_options,
             **self.provider_request_options(provider),
             **({"writing_task": writing_task} if writing_task is not None else {}),
             **({"history": history, "preview": source != "desklet"} if history is not None else {}),
         })
         return True
+
+    def _record_terminal(self, text: str) -> None:
+        if self.sender() is not self._request or self._chat_turn is None:
+            return
+        chat = self._chat_turn[0]
+        self._terminal_log.append((chat, text))
+        self.chat_terminal.emit(chat, text)
+
+    def terminal_history(self, chat) -> list[str]:
+        return [text for owner, text in self._terminal_log if owner == chat]
 
     def provider_request_options(self, provider):
         return {
@@ -854,6 +873,7 @@ class ZyloDeskletWindow(QWidget):
         request, self._request = self._request, None
         if event == "response":
             self._file_matches = request.file_matches
+            self._file_context = request.file_context
             self._file_match_chat = self._chat_turn[0] if self._chat_turn else None
             self._context_answer = request.context_answer
             self._on_worker_response(value)

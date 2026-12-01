@@ -55,6 +55,7 @@ def _open_request_job(pid: int):
 
 class DeskletRequest(QProcess):
     status = pyqtSignal(str)
+    terminal_output = pyqtSignal(str)
     preview = pyqtSignal(str, str)
     outcome = pyqtSignal(str, str)
 
@@ -66,6 +67,7 @@ class DeskletRequest(QProcess):
         self._cancelled = False
         self._result = ("error", "The request process ended without a result.")
         self.file_matches: tuple[str, ...] = ()
+        self.file_context: dict = {}
         self.context_answer: str | None = None
         self.readyReadStandardOutput.connect(self._receive_output)
         self.errorOccurred.connect(self._on_error)
@@ -111,8 +113,12 @@ class DeskletRequest(QProcess):
                 self._start_launch(value)
             elif event == "status":
                 self.status.emit(value)
+            elif event == "terminal" and isinstance(value, str):
+                self.terminal_output.emit(value)
             elif event == "file_matches":
                 self.file_matches = tuple(value)
+            elif event == "file_context" and isinstance(value, dict):
+                self.file_context = value
             elif event == "context":
                 self.context_answer = value
             elif event in ("token", "stream_reset", "partial", "reasoning_summary") and isinstance(value, str):
@@ -405,6 +411,10 @@ def run_request_worker() -> int:
             send("response", text)
             return 0
         worker.pending_file_matches = tuple(request.get("file_matches", ()))
+        file_context = request.get("file_context", {})
+        worker.open_matching_folder = file_context.get("open_matching_folder") is True
+        worker.last_file_path = file_context.get("last_file_path", "")
+        worker.terminal_output = lambda text: send("terminal", text)
         if "history" in request:
             worker.messages[1:] = [
                 {"role": row["role"], "content": row["content"][:8000]}
@@ -414,6 +424,10 @@ def run_request_worker() -> int:
             ]
         def respond(text: str) -> None:
             send("file_matches", worker.pending_file_matches)
+            send("file_context", {
+                "open_matching_folder": worker.open_matching_folder,
+                "last_file_path": worker.last_file_path,
+            })
             if len(worker.messages) > 1 and worker.messages[-1]["role"] == "assistant":
                 send("context", worker.messages[-1]["content"])
             send("response", text)

@@ -20,6 +20,7 @@ RELEASES_URL = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=30"
 INSTALLER_NAME = "liNi-Setup-Windows-x64.exe"
 MAX_RELEASES_BYTES = 2 * 1024 * 1024
 MAX_INSTALLER_BYTES = 128 * 1024 * 1024
+MAX_RELEASE_NOTES_CHARS = 16_000
 DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 
 
@@ -29,6 +30,7 @@ class Release:
     url: str
     size: int
     sha256: str
+    notes: str = ""
 
     @property
     def label(self):
@@ -38,7 +40,7 @@ class Release:
         return ".".join(map(str, parts))
 
 
-def latest_windows_update(releases):
+def latest_windows_update(releases, *, include_installed=False):
     if not isinstance(releases, list):
         raise ValueError("Unexpected release response")
     current_version = tuple(map(int, APP_VERSION.split(".")))
@@ -55,7 +57,7 @@ def latest_windows_update(releases):
         if not match:
             continue
         version = tuple(int(component or "0") for component in match.groups())
-        if version <= current_version:
+        if version < current_version or (version == current_version and (latest is not None or not include_installed)):
             continue
         url = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{INSTALLER_NAME}"
         assets = release.get("assets")
@@ -69,7 +71,9 @@ def latest_windows_update(releases):
             digest = asset.get("digest")
             if (type(size) is int and 0 < size <= MAX_INSTALLER_BYTES
                     and isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)):
-                latest = Release(version if version[3] else version[:3], url, size, digest[7:].lower())
+                notes = release.get("body")
+                notes = notes.strip()[:MAX_RELEASE_NOTES_CHARS] if isinstance(notes, str) else ""
+                latest = Release(version if version[3] else version[:3], url, size, digest[7:].lower(), notes)
                 current_version = version
                 break
     return latest
@@ -81,6 +85,7 @@ class UpdateService(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.available = None
+        self.release_notes = None
         self.busy = False
         self.status = "Ready to check for updates."
         self._network = QNetworkAccessManager(self)
@@ -169,7 +174,9 @@ class UpdateService(QObject):
                 return
             if ok:
                 try:
-                    self.available = latest_windows_update(json.loads(body))
+                    releases = json.loads(body)
+                    self.available = latest_windows_update(releases)
+                    self.release_notes = self.available or latest_windows_update(releases, include_installed=True)
                 except ValueError:
                     ok = False
             if not ok:
