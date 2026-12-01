@@ -170,6 +170,7 @@ class WindowsFileLookupTests(unittest.TestCase):
 
     def test_find_only_duplicate_and_no_match_never_open(self):
         self.check_route("find file mayarkhela.pdf", 1, opens=False)
+        self.check_route("find file mayarkhela.pdf", 0, opens=False)
         self.check_route("open mayarkhela.pdf", 2, opens=False)
         self.check_route("open mayarkhela.pdf", 0, opens=False)
 
@@ -180,8 +181,34 @@ class WindowsFileLookupTests(unittest.TestCase):
                                  filename="Mayar Khela.pdf", confirmation=choice)
 
     def test_multiple_suggestions_require_a_number(self):
-        self.check_route("open mayarkhela.pdf", 2, opens=True,
-                         filename="Mayar Khela.pdf", confirmation="open 2", selected=1)
+        for choice in ("open 2", "2nd one", "open the second one", "option two"):
+            with self.subTest(choice=choice):
+                self.check_route("open mayarkhela.pdf", 2, opens=True,
+                                 filename="Mayar Khela.pdf", confirmation=choice, selected=1)
+
+    def test_find_results_keep_their_numbers_when_opening_more_than_one(self):
+        self.check_route("find file mayarkhela.pdf", 2, opens=True, confirmation="1", followup="2")
+
+    def test_pasted_full_path_offers_to_open_without_asking_the_model(self):
+        with TemporaryDirectory() as workspace:
+            path = Path(workspace, "skill sample.json")
+            path.touch()
+            client = Mock()
+            worker = worker_mod.StepAIWorker(api_key="", client=client, initial_working_dir=workspace)
+            with (
+                patch.object(worker_mod, "discover_skills", return_value={}),
+                patch.object(worker, "launch_item", return_value=worker_mod.LaunchOutcome.STARTED) as launch,
+            ):
+                self.assertIn("Reply Yes", worker.process_request_sync(f'"{path}"'))
+                launch.assert_not_called()
+                self.assertEqual(worker.process_request_sync("open it"), "Started opening skill sample.json.")
+                launch.assert_called_once_with(str(path))
+                self.assertIn("does not exist", worker.process_request_sync(str(path.with_name("missing.json"))))
+                client.complete.assert_not_called()
+
+    def test_open_file_stem_falls_back_to_local_files_after_app_lookup(self):
+        self.check_route("open study-notes", 2, opens=True, filename="study-notes.json",
+                         confirmation="2nd one", selected=1, expected_query="study-notes")
 
     def test_explicit_file_prompt_without_an_extension(self):
         self.check_route("open the file mayarkhela", 1, opens=True, filename="Mayar Khela.pdf",
@@ -194,7 +221,7 @@ class WindowsFileLookupTests(unittest.TestCase):
                          confirmation="Yes", expected_query="vb admission.pdf")
 
     def check_route(self, request, count, *, opens, filename="mayarkhela.pdf", confirmation=None,
-                    selected=0, expected_query="mayarkhela.pdf"):
+                    selected=0, expected_query="mayarkhela.pdf", followup=None):
         with TemporaryDirectory() as workspace:
             paths = [Path(workspace, str(index), filename) for index in range(count)]
             for path in paths:
@@ -210,23 +237,44 @@ class WindowsFileLookupTests(unittest.TestCase):
                 patch.object(worker_mod, "authorize_skill_execution", return_value=(True, "Authorized")),
                 patch.object(worker_mod, "record_skill_execution"),
                 patch.object(worker, "_run_windows_powershell", return_value=result) as scan,
+                patch.object(worker, "_handle_installed_apps", return_value=(None, "No matching app.")),
                 patch.object(worker_mod, "open_windows_item", return_value=worker_mod.LaunchOutcome.STARTED) as launch,
             ):
                 reply = worker.process_request_sync(request)
                 self.assertIn(f"-Name '{expected_query}'", scan.call_args.args[0])
                 if confirmation:
                     launch.assert_not_called()
-                    self.assertIn("Did you mean", reply)
+                    if count == 2:
+                        self.assertIn("Reply with the number", reply)
+                    else:
+                        self.assertIn("Did you mean", reply)
                     next_worker = worker_mod.StepAIWorker(api_key="", client=client, initial_working_dir=workspace)
                     next_worker.pending_file_matches = worker.pending_file_matches
+                    if count == 2:
+                        self.assertIn("from 1 to 2", next_worker.process_request_sync("open it"))
+                        self.assertIn("from 1 to 2", next_worker.process_request_sync("3rd one"))
+                        launch.assert_not_called()
                     reply = next_worker.process_request_sync(confirmation)
-                    self.assertFalse(next_worker.pending_file_matches)
+                    if count == 2:
+                        self.assertEqual(next_worker.pending_file_matches, tuple(map(str, paths)))
+                        self.assertIn("another number", reply)
+                    else:
+                        self.assertFalse(next_worker.pending_file_matches)
                 scan.assert_called_once()
                 if opens:
                     launch.assert_called_once_with(str(paths[selected]))
-                    self.assertEqual(reply, f"Started opening {filename}.")
+                    self.assertEqual(reply.splitlines()[0], f"Started opening {filename}.")
                 else:
                     launch.assert_not_called()
                 if not count:
                     self.assertIn("couldn't find", reply)
+                if followup:
+                    another_worker = worker_mod.StepAIWorker(api_key="", client=client, initial_working_dir=workspace)
+                    another_worker.pending_file_matches = next_worker.pending_file_matches
+                    self.assertIn(f"Started opening {filename}.", another_worker.process_request_sync(followup))
+                    self.assertEqual(launch.call_count, 2)
+                    launch.assert_called_with(str(paths[1]))
+                    self.assertIn("cancelled", another_worker.process_request_sync("No"))
+                    self.assertFalse(another_worker.pending_file_matches)
+                    scan.assert_called_once()
                 client.complete.assert_not_called()

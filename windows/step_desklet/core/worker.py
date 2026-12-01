@@ -1004,7 +1004,15 @@ WINDOWS_NAMED_FILE_RE = re.compile(
     r"|the\s+(?:document|image|photo|picture|video)\s+)(.+)$",
     re.IGNORECASE,
 )
-FILE_CHOICE_RE = re.compile(r"(?:open\s+)?(?:option\s+|#)?([1-9]\d*)", re.IGNORECASE)
+FILE_CHOICE_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+}
+FILE_CHOICE_RE = re.compile(
+    r"(?:please\s+)?(?:open\s+)?(?:the\s+)?(?:(?:option|number)\s+|#)?"
+    r"(?:(?P<number>[0-9]+)(?:st|nd|rd|th)?|(?P<word>" + "|".join(FILE_CHOICE_WORDS) + r"))"
+    r"(?:\s+(?:one|option|file|match))?(?:,?\s+please)?"
+)
 WINDOWS_COMPOUND_OPEN_RE = re.compile(
     r"\b(?:and|then)\s+(?:then\s+)?(?:open|launch|read|summari[sz]e|copy|move|delete|send|edit|search)\b",
     re.IGNORECASE,
@@ -1147,6 +1155,11 @@ class StepAIWorker(QObject):
     ) -> str | AdminToolRequest:
         persisted = self._load_conversation() if self.conversation_path else self.messages[1:]
         self._history_before_turn = list(persisted)
+        if IS_WINDOWS and self.pending_file_matches:
+            reply = self._confirm_file_match(user_text, status_callback)
+            if reply is not None:
+                self._remember_turn(user_text, reply)
+                return reply
         if IS_WINDOWS and (creation := CREATE_SKILL_REQUEST.match(user_text or "")):
             skill = discover_skills().get(CREATE_SKILL_ID)
             description = user_text[creation.end():].strip(" \t:,-")
@@ -1178,11 +1191,6 @@ class StepAIWorker(QObject):
                 return f"I couldn't find a memory skill named **{requested[1]}**."
             clear_skill_memory(skill)
             return f"Cleared the saved details for **{skill.skill_id}**."
-        if IS_WINDOWS and self.pending_file_matches:
-            reply = self._confirm_file_match(user_text, status_callback)
-            if reply is not None:
-                self._remember_turn(user_text, reply)
-                return reply
         installed_skills = discover_skills()
         volume = SET_VOLUME_RE.fullmatch(user_text or "") if IS_WINDOWS else None
         if volume:
@@ -1196,15 +1204,22 @@ class StepAIWorker(QObject):
             if open_intent or file_lookup:
                 target = normalized_target if open_intent else file_lookup[1].strip().strip('"').strip("'")
                 reply = self._handle_file_lookup(
-                    installed_skills.get(FIND_FILE_SKILL), target, status_callback, open_file=open_intent
+                    installed_skills.get(FIND_FILE_SKILL), target, status_callback,
+                    open_file=open_intent,
                 )
                 self._remember_turn(user_text, "Checked the requested file locally.")
+                return reply
+            pasted_path = (user_text or "").strip().strip("\"'")
+            drive, path_tail = os.path.splitdrive(pasted_path)
+            if drive and os.path.isabs(pasted_path) and not re.search(r'[<>:"|?*\r\n]', path_tail):
+                reply = self._handle_file_lookup(None, pasted_path, status_callback, open_file=False)
+                self._remember_turn(user_text, "Checked the supplied path locally.")
                 return reply
             file_hint = self._standalone_file_hint(user_text)
             if file_hint and installed_skills.get(FIND_FILE_SKILL) is not None:
                 reply = self._handle_file_lookup(
                     installed_skills[FIND_FILE_SKILL], file_hint, status_callback,
-                    open_file=False, offer_open=True,
+                    open_file=False, silent_no_match=True,
                 )
                 if reply is not None:
                     self._remember_turn(user_text, "Checked the requested file locally.")
@@ -1223,6 +1238,14 @@ class StepAIWorker(QObject):
                     memory = "Displayed the installed applications locally." if list_apps else reply
                     self._remember_turn(user_text, memory)
                     return reply
+                file_skill = installed_skills.get(FIND_FILE_SKILL)
+                if file_skill and re.fullmatch(r"[\w]+(?:[._-][\w]+)+", app_name):
+                    file_reply = self._handle_file_lookup(
+                        file_skill, app_name, status_callback, open_file=False, silent_no_match=True,
+                    )
+                    if self.pending_file_matches:
+                        self._remember_turn(user_text, "Checked the requested file locally.")
+                        return file_reply
         turn_system_prompt = SYSTEM_PROMPT
         if IS_WINDOWS:
             from step_desklet.core.assistant_context import assistant_context
@@ -1784,7 +1807,7 @@ class StepAIWorker(QObject):
 
     def _handle_file_lookup(
         self, skill: ZyloSkill | None, target: str,
-        status_callback: Optional[Callable[[str], None]], *, open_file: bool, offer_open: bool = False,
+        status_callback: Optional[Callable[[str], None]], *, open_file: bool, silent_no_match: bool = False,
     ) -> str | None:
         if not target:
             return "Enter the name of the file you want to find."
@@ -1792,7 +1815,11 @@ class StepAIWorker(QObject):
             path = self._resolve_directory(target, self.current_working_dir)
             if not os.path.exists(path):
                 return f"That path does not exist: {path}"
-            return self._open_verified_path(path, status_callback) if open_file else path
+            if open_file:
+                return self._open_verified_path(path, status_callback)
+            if os.path.isfile(path):
+                return self._offer_file_matches(os.path.basename(path), [path], exact=True)
+            return path
         if skill is None:
             return "The find-file skill is missing. Upgrade liNi to search by file name, or provide the full path."
 
@@ -1817,7 +1844,7 @@ class StepAIWorker(QObject):
             if isinstance(path, str) and os.path.isabs(path) and os.path.isfile(path)
         ))
         if not paths:
-            if offer_open:
+            if silent_no_match:
                 return None
             if matches.get("Incomplete") is True:
                 return f"I couldn't find {target} in the folders I could read. Some folders were unavailable."
@@ -1825,12 +1852,10 @@ class StepAIWorker(QObject):
         exact = [path for path in paths if os.path.basename(path).lower() == target.lower()]
         if exact and count == 1 and len(paths) == 1 and open_file:
             return self._open_verified_path(exact[0], status_callback)
-        matches = exact or paths
-        if not open_file and not offer_open:
-            heading = f"Found {target}:" if exact else f"Similar filenames for {target}:"
-            return heading + "\n" + "\n".join(matches)
+        return self._offer_file_matches(target, exact or paths, exact=bool(exact))
 
-        self.pending_file_matches = tuple(matches[:5])
+    def _offer_file_matches(self, target: str, paths: list[str], *, exact: bool) -> str:
+        self.pending_file_matches = tuple(paths[:5])
         if len(self.pending_file_matches) == 1:
             path = self.pending_file_matches[0]
             name = os.path.basename(path)
@@ -1848,19 +1873,29 @@ class StepAIWorker(QObject):
         if reply in {"no", "no thanks", "no, thanks", "cancel", "never mind", "nevermind"}:
             return "File opening cancelled."
         choice = FILE_CHOICE_RE.fullmatch(reply)
-        if reply in {"yes", "yes please", "yes, please", "open it"}:
+        if reply in {"yes", "yes please", "yes, please", "open it", "please open it", "open it please", "open it, please"}:
             index = 1 if len(pending) == 1 else 0
         elif choice:
-            index = int(choice[1]) if len(choice[1]) == 1 else 0
+            number = choice["number"]
+            index = FILE_CHOICE_WORDS.get(choice["word"], 0)
+            if number and len(number) == 1:
+                index = int(number)
         else:
             return None
         if not 1 <= index <= len(pending):
             self.pending_file_matches = pending
             return f"Choose a filename by replying with a number from 1 to {len(pending)}, or No."
         path = pending[index - 1]
+        if len(pending) > 1:
+            self.pending_file_matches = pending
         if not os.path.isabs(path) or not os.path.isfile(path):
+            if len(pending) > 1:
+                return "That file is no longer available. Choose another number or search again."
             return "That file is no longer available. Search for it again."
-        return self._open_verified_path(path, status_callback)
+        result = self._open_verified_path(path, status_callback)
+        if len(pending) > 1:
+            return f"{result}\nReply with another number to open a different match, or No to close the list."
+        return result
 
     def _open_verified_path(
         self, path: str, status_callback: Optional[Callable[[str], None]],
