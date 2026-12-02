@@ -35,7 +35,7 @@ from PyQt6.QtWidgets import (
 
 from step_desklet.core.admin_tools import ADMIN_TOOLS
 from step_desklet.core.chats import ACTIVE_CHAT
-from step_desklet.core.organizer import ORGANIZER_PROVIDER, capture_command
+from step_desklet.core.organizer import ALARM_FOLLOW_UP, ORGANIZER_PROVIDER, capture_command
 from step_desklet.core.config import (
     DEFAULT_DESKLET_WIDTH,
     DEFAULT_DESKLET_X,
@@ -772,7 +772,12 @@ class ZyloDeskletWindow(QWidget):
         prompt = prompt.strip()
         if not prompt or self._busy or self._shutting_down or (vision and self.chat_store is None):
             return False
-        local_organizer = not (vision or attachments or reused_files or writing_task) and capture_command(prompt) is not None
+        organizer_command = None if vision or attachments or reused_files or writing_task else capture_command(prompt)
+        local_organizer = organizer_command is not None
+        alarm_context = (
+            local_organizer and organizer_command[0] == ALARM_FOLLOW_UP
+            and self.chat_store is not None and self.chat_store.has_alarm_context(chat_id)
+        )
         refresh_local_date()
         self._provider_status_timer.stop()
         self._autoclear_timer.stop()
@@ -836,7 +841,7 @@ class ZyloDeskletWindow(QWidget):
             "file_matches": file_matches,
             "file_context": file_context,
             "options": worker_options,
-            **({"operation": "organizer"} if local_organizer else {}),
+            **({"operation": "organizer", "alarm_context": alarm_context} if local_organizer else {}),
             **({"vision": vision} if vision else {}),
             **({"attachment_request": {
                 "database": str(self.chat_store.path.resolve()), "chat": chat, "message": message,

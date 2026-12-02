@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from step_desklet.core.organizer import LATE_WINDOW, OrganizerStore, Reminder, capture_command, format_due, reminder_details
+from step_desklet.core.organizer import (
+    ALARM_FOLLOW_UP, LATE_WINDOW, OrganizerStore, Reminder, capture_command, format_due, reminder_details,
+)
 from step_desklet.core.skills import REMINDER_SKILL_ID, authorize_skill_execution, discover_skills
 
 _ID = re.compile(r"[a-f0-9]{32}")
@@ -95,11 +97,15 @@ def cancel_reminder(reminder_id: str) -> bool:
     return True
 
 
-def run_organizer_command(prompt: str) -> str:
+def run_organizer_command(prompt: str, *, alarm_context: bool = False) -> str:
     command = capture_command(prompt)
     if command is None:
         raise ValueError("Unknown notes or reminder command.")
     kind, detail = command
+    if kind == ALARM_FOLLOW_UP:
+        if not alarm_context:
+            return "To create an alarm, say 'Set an alarm at 19:55', or open RAT → Alarms."
+        kind = "alarm"
     if kind == "help":
         return (
             "Try ‘Set a timer for 10 minutes’, ‘Set an alarm at 7 AM’, or ‘Remind me tomorrow at 7 AM to revise’. "

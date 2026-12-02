@@ -10,7 +10,7 @@ from pathlib import Path
 
 from step_desklet.core.chat_files import ATTACHMENT_SCHEMA
 from step_desklet.core.config import get_config_dir, get_conversation_file
-from step_desklet.core.organizer import ORGANIZER_PROVIDER
+from step_desklet.core.organizer import ALARM_FOLLOW_UP, ORGANIZER_PROVIDER, capture_command
 
 
 class _ActiveChat:
@@ -145,6 +145,20 @@ class ChatStore:
                                AND context IS NOT NULL AND provider IS NOT ?
                                ORDER BY id DESC LIMIT ?""", (chat, ORGANIZER_PROVIDER, limit)).fetchall()
             return [{"role": r["role"], "content": r["context"][:8000]} for r in reversed(rows)]
+
+    def has_alarm_context(self, chat_id: int | None | _ActiveChat) -> bool:
+        with self._db() as db:
+            chat = self._get(db, "active") if chat_id is ACTIVE_CHAT else chat_id
+            prompts = db.execute(
+                "SELECT text FROM messages WHERE chat=? AND role='user' ORDER BY id DESC", (chat,)
+            )
+            for (text,) in prompts:
+                command = capture_command(text)
+                if command is None:
+                    return False
+                if command[0] != ALARM_FOLLOW_UP:
+                    return command[0] == "alarm"
+        return False
 
     def begin(self, text, provider, source, *, chat_id: int | None | _ActiveChat = ACTIVE_CHAT):
         with self._db() as db:

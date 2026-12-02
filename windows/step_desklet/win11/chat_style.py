@@ -132,7 +132,7 @@ TRANSCRIPT_STYLE = """
     .live-turn { display: flow-root; min-height: calc(100vh - 40px); }
     .thinking { color: #cfcede; margin: 14px 0 24px; }
     .thinking-inline { white-space: nowrap; }
-    .thinking-dots { display: inline-flex; gap: 2px; margin-left: 2px; vertical-align: .08em; }
+    .thinking-dots { display: inline-flex; gap: 2px; vertical-align: .08em; }
     .thinking-dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--accent-0);
         animation: thinking-pulse 1.15s ease-in-out infinite; }
     .thinking-dots i:nth-child(2) { background: var(--accent-1); animation-delay: -.18s; }
@@ -171,6 +171,7 @@ TRANSCRIPT_STYLE = """
     th { background: #222535; }
     pre { background: #1c1f2d; color: #d1e0fa; padding: 12px 15px; border-radius: 9px; overflow: auto; }
     code { font-family: Consolas, monospace; }
+    .attachment-reference { padding: 1px 4px; border-radius: 4px; }
     blockquote { margin-left: 0; padding-left: 14px; border-left: 2px solid #77639f; }
     mjx-container[display="true"] { overflow: auto; padding: 4px 0; }
 """

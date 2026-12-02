@@ -529,6 +529,14 @@ class VoiceAndChatsTests(unittest.TestCase):
             desklet._request.outcome.emit("response", "Alarm set.")
             self.assertEqual(start.call_count, 2)
 
+            window.composer.setPlainText("set again on 19 55")
+            window._send()
+            payload = start.call_args.args[1]
+            self.assertEqual(payload["operation"], "organizer")
+            self.assertTrue(payload["alarm_context"])
+            desklet._request.outcome.emit("response", "Alarm set.")
+            self.assertEqual(start.call_count, 3)
+
     def test_image_upload_requires_vision_and_closing_chat_unloads_it(self):
         from PyQt6.QtCore import QMimeData, QUrl
         from step_desklet.core.config import get_settings_file, write_json_file
@@ -856,6 +864,20 @@ class VoiceAndChatsTests(unittest.TestCase):
         escaped = r"- BOYA BY-M1\** - Wired"
         self.assertEqual(normalize_markdown(code + "\n" + escaped), code + "\n" + escaped)
 
+    def test_attachment_references_render_as_inline_code_in_both_chat_views(self):
+        from step_desklet.win11.chat_window import markdown_html
+
+        text = ("Read **this** [11 semester 1 2025 (2).pdf, page 1] and 【scores.csv, rows 3-4】.\n\n"
+                "[example.pdf, page 2](https://example.com/document)\n\n"
+                "`[inside.pdf, page 4]`\n\n~~~text\n[sample.pdf, page 5]\n~~~")
+        for math in (False, True):
+            with self.subTest(math=math):
+                markup = markdown_html(text, math=math)
+                self.assertEqual(markup.count('class="attachment-reference"'), 2)
+                self.assertIn("[11 semester 1 2025 (2).pdf, page 1]</code>", markup)
+                self.assertIn("【scores.csv, rows 3-4】</code>", markup)
+                self.assertIn('href="https://example.com/document"', markup)
+
     def test_live_chat_focus_glow_and_reply_reveal(self):
         from PyQt6.QtCore import QPoint, QPointF, Qt
         from PyQt6.QtGui import QWheelEvent
@@ -889,6 +911,10 @@ class VoiceAndChatsTests(unittest.TestCase):
             QTest.qWait(280)
             viewer = window.viewer
             scrollbar = viewer.verticalScrollBar()
+            for _ in range(20):
+                if not viewer.is_scrolling:
+                    break
+                QTest.qWait(20)
             focused_at = viewer._latest_top()
             self.assertGreater(focused_at, 0)
             self.assertEqual(scrollbar.value(), focused_at)
@@ -913,7 +939,7 @@ class VoiceAndChatsTests(unittest.TestCase):
                     desklet._request.status.emit(status)
                     self.assertEqual(viewer._thinking_block.text(), expected)
                     markup = window._render_markup(store.messages(chat), pending=True, math=True)
-                    self.assertIn(f'>{expected}<span class="thinking-dots"', markup)
+                    self.assertIn(f'>{expected} <span class="thinking-dots"', markup)
 
             desklet.chat_preview.emit("partial", "Here is the **streaming** reply.")
             QTest.qWait(100)

@@ -13,6 +13,7 @@ from uuid import uuid4
 from step_desklet.core.config import get_config_dir
 
 ORGANIZER_PROVIDER = "local-organizer"
+ALARM_FOLLOW_UP = "alarm-follow-up"
 REMINDER_KINDS = ("Reminder", "Alarm", "Timer")
 MAX_DELAY = 365 * 24 * 60 * 60
 LATE_WINDOW = 24 * 60 * 60
@@ -25,6 +26,12 @@ _REMINDER = re.compile(
     re.I | re.S,
 )
 _COMMAND_PREFIX = re.compile(r"^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?", re.I)
+_ALARM_REPEAT = re.compile(
+    r"(?:set|schedule)\s+(?:(?:it\s+)?again|another(?:\s+one)?)\s+"
+    r"(?P<detail>(?:(?:on|at|for)\s+)?"
+    r"(?=today\b|tomorrow\b|\d{4}-\d{2}-\d{2}\b|\d{1,2}(?:(?::|\s+)\d{2}\b|\s*(?:am|pm)\b)).+)",
+    re.I,
+)
 _LIST = re.compile(r"(?:show|list)\s+(?:my\s+)?(?:reminders|alarms|timers)[.!]?", re.I)
 _HELP = re.compile(r"(?:run|use)\s+(?:skill\s+)?reminder[.!]?", re.I)
 _LABEL = re.compile(r"\s+(?:to|called|named)\s+", re.I)
@@ -35,8 +42,8 @@ _DURATION_PART = re.compile(
 _DURATION_JOIN = re.compile(r"(?:\s|,)*(?:\band\b\s*)?", re.I)
 _CLOCK_DAY = r"today|tomorrow|\d{4}-\d{2}-\d{2}"
 _CLOCK = re.compile(
-    rf"(?:(?:on\s+)?(?P<day>{_CLOCK_DAY})\s+)?(?:at\s+)?"
-    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?:\s*(?P<meridian>am|pm))?"
+    rf"(?:(?:on\s+)?(?P<day>{_CLOCK_DAY})\s+)?(?:(?:at|on)\s+)?"
+    r"(?P<hour>\d{1,2})(?:(?::|\s+)(?P<minute>\d{2}))?(?:\s*(?P<meridian>am|pm))?"
     rf"(?:\s+(?:on\s+)?(?P<day_after>{_CLOCK_DAY}))?", re.I,
 )
 
@@ -54,13 +61,15 @@ def format_due(due: int) -> str:
 
 
 def capture_command(prompt: str):
-    """Recognize explicit local commands without handing personal text to a provider."""
+    """Recognize local commands and alarm follow-ups."""
     text = _COMMAND_PREFIX.sub("", prompt.strip(), count=1)
     if match := _NOTE.fullmatch(text):
         return "note", match[1].strip()
     if match := _REMINDER.fullmatch(text):
         kind = next(kind for kind in ("reminder", "alarm", "timer") if match[kind])
         return kind, match["detail"].strip()
+    if match := _ALARM_REPEAT.fullmatch(text):
+        return ALARM_FOLLOW_UP, match["detail"]
     if _LIST.fullmatch(text):
         return "list", ""
     if _HELP.fullmatch(text):

@@ -53,6 +53,14 @@ MATH_OR_CODE = re.compile(
     r"```[\s\S]*?```|`[^`\n]+`|\$\$[\s\S]+?\$\$"
     r"|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$[^$\n]+?(?<!\\)\$"
 )
+_ATTACHMENT_EXTENSION = "|".join(re.escape(ext) for ext in sorted(SUPPORTED_SUFFIXES))
+_REFERENCE_TEXT = rf"[^\[\]【】\x60\r\n]+(?:{_ATTACHMENT_EXTENSION}),[ \t]*[^\[\]【】\x60\r\n]+"
+_REFERENCE_OR_LITERAL = re.compile(
+    r"^ {0,3}~{3,}[^\n]*\n[\s\S]*?^ {0,3}~{3,}[ \t]*$|"
+    + MATH_OR_CODE.pattern
+    + rf"|(?P<reference>(?<!\\)\[{_REFERENCE_TEXT}\](?![\[(])|【{_REFERENCE_TEXT}】)",
+    re.I | re.M,
+)
 TABLE_PIPE = re.compile(r"(?<!\\)\|")
 TABLE_SEPARATOR = re.compile(r"\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?")
 CODE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -109,6 +117,7 @@ def style_markdown_table(match):
 def markdown_html(text, *, math=False):
     equations = {}
     highlighted = {}
+    references = {}
     tick = chr(96) * 3
 
     def highlight_fence(match):
@@ -127,7 +136,15 @@ def markdown_html(text, *, math=False):
         highlighted[token] = highlight(match[2], lexer, HtmlFormatter(noclasses=True, style="native"))
         return "\n\n" + token + "\n\n"
 
-    text = normalize_markdown(text)
+    def preserve_reference(match):
+        reference = match["reference"]
+        if reference is None:
+            return match[0]
+        token = f"ZYLOATTACHMENTREF{len(references)}X"
+        references[token] = html.escape(reference)
+        return token
+
+    text = _REFERENCE_OR_LITERAL.sub(preserve_reference, normalize_markdown(text))
     text = re.sub(tick + r"([-\w]*)[^\n]*\n([\s\S]*?)" + tick, highlight_fence, text)
     if math:
         def preserve(match):
@@ -151,6 +168,11 @@ def markdown_html(text, *, math=False):
         result = result.replace(token, equation)
     for token, code in highlighted.items():
         result = re.sub(r"<p\b[^>]*>" + token + r"</p>", lambda _: code, result)
+    for token, reference in references.items():
+        result = result.replace(
+            token, '<code class="attachment-reference" style="background-color:#302842;'
+            f'color:#e8dbff;font-family:Consolas;">{reference}</code>',
+        )
     return result
 
 
@@ -426,9 +448,11 @@ class ChatTranscript(QTextBrowser):
                 line = block.layout().lineAt(0)
                 if line.isValid():
                     x, _ = line.cursorToX(text_end)
+                    font = block.begin().fragment().charFormat().font()
+                    space = QFontMetricsF(font).horizontalAdvance(" ")
                     painter.setPen(Qt.PenStyle.NoPen)
                     self.workspace.paint_thinking(painter, QPointF(
-                        bounds.left() + x - offset_x + 4,
+                        bounds.left() + x - offset_x + space + 3,
                         bounds.top() + line.y() + line.ascent() - offset_y - 1,
                     ))
             if self._reply_block and self.reply_started is not None:
@@ -1592,7 +1616,7 @@ class ChatsWindow(QMainWindow):
             activity = html.escape(activity.rstrip(".…"))
             if math:
                 dots = '<span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>'
-                activity = f'<span class="thinking-inline">{activity}{dots}</span>'
+                activity = f'<span class="thinking-inline">{activity} {dots}</span>'
             else:
                 activity = f'<a name="lini-thinking"></a>{activity}'
             parts.append(f'<p class="thinking">{activity}</p>')

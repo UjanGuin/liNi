@@ -348,7 +348,7 @@ def run_request_worker() -> int:
             if "cancel_reminder" in request:
                 answer = "Reminder cancelled." if cancel_reminder(request["cancel_reminder"]) else "This reminder is no longer pending."
             else:
-                answer = run_organizer_command(request["prompt"])
+                answer = run_organizer_command(request["prompt"], alarm_context=request.get("alarm_context") is True)
             send("file_matches", request.get("file_matches", []))
             send("file_context", request.get("file_context", {}))
             send("response", answer)

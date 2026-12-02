@@ -12,8 +12,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
-from step_desklet.core.chats import ChatStore
-from step_desklet.core.organizer import ORGANIZER_PROVIDER, OrganizerStore, Reminder, capture_command, reminder_details
+from step_desklet.core.chats import ACTIVE_CHAT, ChatStore
+from step_desklet.core.organizer import (
+    ALARM_FOLLOW_UP, ORGANIZER_PROVIDER, OrganizerStore, Reminder, capture_command, reminder_details,
+)
 
 
 class OrganizerTests(unittest.TestCase):
@@ -21,12 +23,16 @@ class OrganizerTests(unittest.TestCase):
         now = datetime(2026, 12, 2, 18).timestamp()
         self.assertEqual(capture_command("Note: বাংলা\nsecond line"), ("note", "বাংলা\nsecond line"))
         self.assertIsNone(capture_command("How do I set an alarm?"))
+        self.assertIsNone(capture_command("set it again to blue"))
+        self.assertIsNone(capture_command("set another 5 minutes"))
+        self.assertEqual(capture_command("set again on 19 55"), (ALARM_FOLLOW_UP, "on 19 55"))
         for command, expected_kind, delay, label in (
             ("Start a timer for 1h 15m and 5s", "timer", 4505, "Timer"),
             ("Remind me in 12 minutes to check the oven", "reminder", 720, "check the oven"),
             ("Remind me to revise in 20 minutes", "reminder", 1200, "revise"),
             ("Set an alarm at 7 AM", "alarm", 46800, "Alarm"),
             ("set a alarm on today 19:31", "alarm", 5460, "Alarm"),
+            ("set an alarm on today 19 55", "alarm", 6900, "Alarm"),
             ("Set an alaram at 19:31 today called Study", "alarm", 5460, "Study"),
             ("Remind me tomorrow at 7 AM to revise", "reminder", 46800, "revise"),
         ):
@@ -132,27 +138,46 @@ class OrganizerTests(unittest.TestCase):
             self.assertIn("Saved to Quick Notes", messages["response"])
             self.assertEqual(OrganizerStore(root / "organizer.sqlite3").notes()[0][1], "Keep this local")
 
+    def test_alarm_context_follows_user_requests_in_the_same_chat_only(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            store = ChatStore(root / "chat.db", legacy=root / "legacy.json", boot="100")
+            chat, message = store.begin("set a alarm on today 19:31", "groq", "chat")
+            store.finish(chat, message, "Both alarms have been set", "", "groq")
+            store.begin("set again on 19 55", ORGANIZER_PROVIDER, "chat", chat_id=chat)
+            self.assertTrue(store.has_alarm_context(ACTIVE_CHAT))
+            self.assertTrue(store.has_alarm_context(chat))
+            self.assertFalse(store.has_alarm_context(None))
+            store.begin("Set a timer for 5 minutes", ORGANIZER_PROVIDER, "chat", chat_id=chat)
+            self.assertFalse(store.has_alarm_context(chat))
+
     def test_chat_alarm_appears_in_rat_and_uses_a_local_worker(self):
         from step_desklet.win11.request_process import run_request_worker
 
         now = datetime(2026, 12, 2, 18).timestamp()
-        prompt = "set a alarm on today 19:31"
-        payload = json.dumps({"operation": "organizer", "prompt": prompt}) + "\n"
-        output = io.StringIO()
         with (
             TemporaryDirectory() as folder,
-            patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(payload.encode()))),
             patch("step_desklet.core.organizer.get_config_dir", return_value=Path(folder)),
             patch("step_desklet.core.organizer.time.time", return_value=now),
             patch("step_desklet.win11.reminders.discover_skills", return_value={"reminder": object()}),
             patch("step_desklet.win11.reminders.authorize_skill_execution", return_value=(True, "")),
             patch("step_desklet.win11.reminders.register_reminder") as register,
             patch("step_desklet.core.config.read_env_keys", side_effect=AssertionError("provider configured")),
-            redirect_stdout(output),
         ):
-            self.assertEqual(run_request_worker(), 0)
-            [alarm] = OrganizerStore().reminders()
-            register.assert_called_once_with(alarm)
-            self.assertEqual((alarm.kind, alarm.label, alarm.due), ("Alarm", "Alarm", now + 5460))
-        messages = dict(json.loads(line) for line in output.getvalue().splitlines())
-        self.assertIn("RAT", messages["response"])
+            for prompt, context, count in (
+                ("set again on 19 55", False, 0),
+                ("set a alarm on today 19:31", False, 1),
+                ("set again on 19 55", True, 2),
+            ):
+                with self.subTest(prompt=prompt, context=context):
+                    payload = json.dumps({"operation": "organizer", "prompt": prompt, "alarm_context": context}) + "\n"
+                    output = io.StringIO()
+                    with patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(payload.encode()))), redirect_stdout(output):
+                        self.assertEqual(run_request_worker(), 0)
+                    messages = dict(json.loads(line) for line in output.getvalue().splitlines())
+                    self.assertIn("RAT", messages["response"])
+                    self.assertEqual(register.call_count, count)
+            alarms = OrganizerStore().reminders()
+            self.assertEqual([(alarm.kind, alarm.label, alarm.due) for alarm in alarms], [
+                ("Alarm", "Alarm", now + 5460), ("Alarm", "Alarm", now + 6900),
+            ])
