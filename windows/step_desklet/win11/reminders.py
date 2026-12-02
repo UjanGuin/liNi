@@ -62,20 +62,22 @@ def _task_xml(item: Reminder, sid: str, executable: Path, arguments: list[str]) 
 
 
 def register_reminder(item: Reminder) -> None:
+    name = _task_name(item.id)
+    executable = Path(sys.executable)
+    arguments = ["--show-reminder", item.id]
+    if not getattr(sys, "frozen", False):
+        executable = executable.with_name("pythonw.exe")
+        if not executable.is_file():
+            raise RuntimeError("liNi's windowed Python launcher is missing. Reinstall liNi to schedule alerts.")
+        arguments.insert(0, str(Path(__file__).resolve().parents[2] / "zylo_win11.py"))
     identity = _run_windows_tool("whoami", "/user", "/fo", "csv", "/nh")
     sid = _SID.search(identity.stdout) if identity.returncode == 0 else None
     if sid is None:
         raise RuntimeError("liNi could not identify the signed-in Windows user.")
-    executable = Path(sys.executable)
-    arguments = ["--show-reminder", item.id]
-    if not getattr(sys, "frozen", False):
-        if (windowless := executable.with_name("pythonw.exe")).is_file():
-            executable = windowless
-        arguments.insert(0, str(Path(__file__).resolve().parents[2] / "zylo_win11.py"))
     with tempfile.TemporaryDirectory(prefix="lini-reminder-") as staging:
         xml = Path(staging) / "reminder.xml"
         xml.write_bytes(_task_xml(item, sid[0], executable, arguments))
-        result = _run_windows_tool("schtasks", "/Create", "/TN", _task_name(item.id), "/XML", str(xml))
+        result = _run_windows_tool("schtasks", "/Create", "/TN", name, "/XML", str(xml))
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()
         raise RuntimeError(f"Windows Task Scheduler could not create the {item.kind.lower()}. {detail}".strip())
@@ -127,7 +129,7 @@ def run_organizer_command(prompt: str) -> str:
     kind = kind.capitalize()
     due, label = reminder_details(kind, detail)
     item = store.schedule(kind, label, due, register_reminder)
-    return f"{kind} set for {format_due(item.due)}."
+    return f"{kind} set for {format_due(item.due)}. Open RAT → {kind}s to see it."
 
 
 def show_reminder(reminder_id: str) -> int:
@@ -154,6 +156,7 @@ def show_reminder(reminder_id: str) -> int:
     app.setWindowIcon(zylo_app_icon())
     dialog = CompactDialog(f"liNi {item.kind}", width=320, stay_on_top=True)
     label = QLabel(item.label)
+    label.setObjectName("AlertTitle")
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
     dialog.content.addWidget(label)

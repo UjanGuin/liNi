@@ -31,6 +31,8 @@ ORGANIZER_STYLE = """
         background: #211c2d; border: 1px solid #3d324e; border-radius: 12px;
     }
     QFrame#NoteSheet { background: #251e32; }
+    QWidget#OrganizerContent QToolButton#RatDelete:hover,
+    QWidget#OrganizerContent QToolButton#RatDelete:focus { background: #583647; border-color: #a7718d; }
     QWidget#OrganizerContent QLineEdit {
         background: #1b1725; color: #eeeaf8; border: 1px solid #4a3e5a; border-radius: 8px; padding: 6px 8px;
     }
@@ -58,6 +60,7 @@ ORGANIZER_STYLE = """
     QWidget#OrganizerContent QListWidget::item:selected { background: #423253; color: #f2e8ff; }
     QFrame#PopupPanel { background: #271f34; border: 1px solid #655177; border-radius: 15px; }
     QLabel#PopupTitle { font-size: 16px; font-weight: 650; }
+    QDialog#OrganizerPopup QLabel#AlertTitle { font-size: 18px; font-weight: 650; }
     QLabel#ClockSeparator { color: #c9b4f0; font-size: 24px; }
     QDialog#OrganizerPopup QLabel#ClockDigit {
         background: #1a1425; color: #e9dafd; border: 1px solid #574469; border-radius: 9px;

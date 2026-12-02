@@ -20,7 +20,7 @@ LATE_WINDOW = 24 * 60 * 60
 _NOTE = re.compile(r"(?:/note\b|note\s*:|(?:take|save|add)\s+(?:a\s+)?note\b)\s*:?\s*(.*)", re.I | re.S)
 _REMINDER = re.compile(
     r"(?:(?P<reminder>/remind\b|remind\s+me\b|(?:set|add|create)\s+(?:a\s+)?reminder\b)"
-    r"|(?P<alarm>/alarm\b|(?:set|add|create)\s+(?:an\s+)?alarm\b)"
+    r"|(?P<alarm>/alarm\b|(?:set|add|create|make)\s+(?:(?:an?|the)\s+)?alar(?:a)?m\b)"
     r"|(?P<timer>/timer\b|(?:set|start|create)\s+(?:a\s+)?timer\b))\s*:?[ \t]*(?P<detail>.*)",
     re.I | re.S,
 )
@@ -33,9 +33,11 @@ _DURATION_PART = re.compile(
     r"(\d{1,6})\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", re.I,
 )
 _DURATION_JOIN = re.compile(r"(?:\s|,)*(?:\band\b\s*)?", re.I)
+_CLOCK_DAY = r"today|tomorrow|\d{4}-\d{2}-\d{2}"
 _CLOCK = re.compile(
-    r"(?:(today|tomorrow|\d{4}-\d{2}-\d{2})\s+)?(?:at\s+)?"
-    r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", re.I,
+    rf"(?:(?:on\s+)?(?P<day>{_CLOCK_DAY})\s+)?(?:at\s+)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?:\s*(?P<meridian>am|pm))?"
+    rf"(?:\s+(?:on\s+)?(?P<day_after>{_CLOCK_DAY}))?", re.I,
 )
 
 
@@ -93,16 +95,16 @@ def reminder_details(kind: str, text: str, *, now: float | None = None) -> tuple
 
     timing = re.sub(r"^for\s+", "", timing, count=1, flags=re.I)
     match = _CLOCK.fullmatch(timing)
-    if not match or (match[3] is None and match[4] is None):
+    if not match or not (match["minute"] or match["meridian"]) or (match["day"] and match["day_after"]):
         raise ValueError("Enter a time such as 7 AM, 18:30, or tomorrow at 7 AM.")
-    day_text, hour, minute, meridian = match.groups()
-    hour, minute = int(hour), int(minute or 0)
+    day_text = (match["day"] or match["day_after"] or "").lower()
+    hour, minute = int(match["hour"]), int(match["minute"] or 0)
+    meridian = match["meridian"]
     if meridian:
         if not 1 <= hour <= 12:
             raise ValueError("Use an hour between 1 and 12 with AM or PM.")
         hour = hour % 12 + (12 if meridian.lower() == "pm" else 0)
     today = datetime.fromtimestamp(now).date()
-    day_text = (day_text or "").lower()
     day = today + timedelta(days=day_text == "tomorrow") if day_text in ("", "today", "tomorrow") else date.fromisoformat(day_text)
     local = datetime.combine(day, clock_time(hour, minute))
     if not day_text and local.timestamp() <= now:

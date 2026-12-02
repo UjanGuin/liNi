@@ -456,6 +456,9 @@ class VoiceAndChatsTests(unittest.TestCase):
         item = timer.store.schedule("Timer", "Review", int(time.time()) + 400, lambda _: None)
         timer._refresh_reminders()
         row = timer.rows[0]
+        self.assertEqual(row.trash.iconSize().width(), 26)
+        self.assertEqual(row.trash.size().width(), 44)
+        self.assertGreaterEqual(timer.reminders.item(0).sizeHint().height(), row.trash.height())
         self.assertEqual(row.delete_visibility.opacity(), 0)
         self.app.sendEvent(row.trash, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
         self.assertEqual(row.delete_visibility.opacity(), 1)
@@ -519,6 +522,12 @@ class VoiceAndChatsTests(unittest.TestCase):
             desklet._request.outcome.emit("response", "Saved to Quick Notes.")
             self.assertEqual(start.call_count, 1)
             self.assertEqual(desklet.chat_store.history(window._chat_id, 8), [])
+
+            window.composer.setPlainText("set a alarm on today 19:31")
+            window._send()
+            self.assertEqual(start.call_args.args[1]["operation"], "organizer")
+            desklet._request.outcome.emit("response", "Alarm set.")
+            self.assertEqual(start.call_count, 2)
 
     def test_image_upload_requires_vision_and_closing_chat_unloads_it(self):
         from PyQt6.QtCore import QMimeData, QUrl

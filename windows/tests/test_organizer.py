@@ -26,6 +26,8 @@ class OrganizerTests(unittest.TestCase):
             ("Remind me in 12 minutes to check the oven", "reminder", 720, "check the oven"),
             ("Remind me to revise in 20 minutes", "reminder", 1200, "revise"),
             ("Set an alarm at 7 AM", "alarm", 46800, "Alarm"),
+            ("set a alarm on today 19:31", "alarm", 5460, "Alarm"),
+            ("Set an alaram at 19:31 today called Study", "alarm", 5460, "Study"),
             ("Remind me tomorrow at 7 AM to revise", "reminder", 46800, "revise"),
         ):
             with self.subTest(command=command):
@@ -96,11 +98,21 @@ class OrganizerTests(unittest.TestCase):
             self.assertEqual(args[:4], ("/Create", "/TN", "liNi-Reminder-" + item.id, "/XML"))
             scheduled = ET.parse(args[4]).getroot()
             self.assertTrue(scheduled.findtext(".//{*}Arguments").endswith("--show-reminder " + item.id))
+            self.assertEqual(Path(scheduled.findtext(".//{*}Command")).name, "pythonw.exe")
             return SimpleNamespace(returncode=0)
 
-        with patch("step_desklet.win11.reminders._run_windows_tool", side_effect=run) as native:
-            register_reminder(item)
-            self.assertEqual(native.call_count, 2)
+        with TemporaryDirectory() as folder:
+            executable = Path(folder) / "python.exe"
+            with (
+                patch("step_desklet.win11.reminders.sys.executable", str(executable)),
+                patch("step_desklet.win11.reminders._run_windows_tool", side_effect=run) as native,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "windowed Python launcher is missing"):
+                    register_reminder(item)
+                native.assert_not_called()
+                executable.with_name("pythonw.exe").touch()
+                register_reminder(item)
+                self.assertEqual(native.call_count, 2)
 
     def test_request_worker_saves_notes_without_configuring_an_ai_provider(self):
         from step_desklet.win11.request_process import run_request_worker
@@ -119,3 +131,28 @@ class OrganizerTests(unittest.TestCase):
             messages = dict(json.loads(line) for line in output.getvalue().splitlines())
             self.assertIn("Saved to Quick Notes", messages["response"])
             self.assertEqual(OrganizerStore(root / "organizer.sqlite3").notes()[0][1], "Keep this local")
+
+    def test_chat_alarm_appears_in_rat_and_uses_a_local_worker(self):
+        from step_desklet.win11.request_process import run_request_worker
+
+        now = datetime(2026, 12, 2, 18).timestamp()
+        prompt = "set a alarm on today 19:31"
+        payload = json.dumps({"operation": "organizer", "prompt": prompt}) + "\n"
+        output = io.StringIO()
+        with (
+            TemporaryDirectory() as folder,
+            patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(payload.encode()))),
+            patch("step_desklet.core.organizer.get_config_dir", return_value=Path(folder)),
+            patch("step_desklet.core.organizer.time.time", return_value=now),
+            patch("step_desklet.win11.reminders.discover_skills", return_value={"reminder": object()}),
+            patch("step_desklet.win11.reminders.authorize_skill_execution", return_value=(True, "")),
+            patch("step_desklet.win11.reminders.register_reminder") as register,
+            patch("step_desklet.core.config.read_env_keys", side_effect=AssertionError("provider configured")),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(run_request_worker(), 0)
+            [alarm] = OrganizerStore().reminders()
+            register.assert_called_once_with(alarm)
+            self.assertEqual((alarm.kind, alarm.label, alarm.due), ("Alarm", "Alarm", now + 5460))
+        messages = dict(json.loads(line) for line in output.getvalue().splitlines())
+        self.assertIn("RAT", messages["response"])
