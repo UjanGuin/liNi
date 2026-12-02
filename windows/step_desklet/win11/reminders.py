@@ -1,0 +1,180 @@
+"""Schedule and present liNi alarms through the Windows Task Scheduler."""
+
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+from step_desklet.core.organizer import LATE_WINDOW, OrganizerStore, Reminder, capture_command, format_due, reminder_details
+from step_desklet.core.skills import REMINDER_SKILL_ID, authorize_skill_execution, discover_skills
+
+_ID = re.compile(r"[a-f0-9]{32}")
+_SID = re.compile(r"\bS-1-(?:\d+-)+\d+\b")
+
+
+def _run_windows_tool(name: str, *args):
+    folder = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    try:
+        return subprocess.run(
+            [str(folder / (name + ".exe")), *args], capture_output=True, encoding="oem", errors="replace",
+            timeout=8, creationflags=subprocess.CREATE_NO_WINDOW, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError("Windows Task Scheduler could not respond. Try again.") from error
+
+
+def _task_name(reminder_id: str) -> str:
+    if not _ID.fullmatch(reminder_id):
+        raise ValueError("Unknown reminder.")
+    return "liNi-Reminder-" + reminder_id
+
+
+def _task_xml(item: Reminder, sid: str, executable: Path, arguments: list[str]) -> bytes:
+    root = ET.Element("Task", version="1.2", xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task")
+
+    def write(parent, values):
+        for name, value in values.items():
+            ET.SubElement(parent, name).text = value
+
+    trigger = ET.SubElement(ET.SubElement(root, "Triggers"), "TimeTrigger")
+    write(trigger, {
+        "StartBoundary": datetime.fromtimestamp(item.due, timezone.utc).isoformat(timespec="seconds"),
+        "EndBoundary": datetime.fromtimestamp(item.due + LATE_WINDOW, timezone.utc).isoformat(timespec="seconds"),
+    })
+    principal = ET.SubElement(ET.SubElement(root, "Principals"), "Principal", id="User")
+    write(principal, {"UserId": sid, "LogonType": "InteractiveToken", "RunLevel": "LeastPrivilege"})
+    write(ET.SubElement(root, "Settings"), {
+        "MultipleInstancesPolicy": "IgnoreNew",
+        "DisallowStartIfOnBatteries": "false",
+        "StopIfGoingOnBatteries": "false",
+        "StartWhenAvailable": "true",
+        "ExecutionTimeLimit": "PT15M",
+        "DeleteExpiredTaskAfter": "PT0S",
+    })
+    action = ET.SubElement(ET.SubElement(root, "Actions", Context="User"), "Exec")
+    write(action, {"Command": str(executable), "Arguments": subprocess.list2cmdline(arguments)})
+    return ET.tostring(root, encoding="utf-16", xml_declaration=True)
+
+
+def register_reminder(item: Reminder) -> None:
+    identity = _run_windows_tool("whoami", "/user", "/fo", "csv", "/nh")
+    sid = _SID.search(identity.stdout) if identity.returncode == 0 else None
+    if sid is None:
+        raise RuntimeError("liNi could not identify the signed-in Windows user.")
+    executable = Path(sys.executable)
+    arguments = ["--show-reminder", item.id]
+    if not getattr(sys, "frozen", False):
+        if (windowless := executable.with_name("pythonw.exe")).is_file():
+            executable = windowless
+        arguments.insert(0, str(Path(__file__).resolve().parents[2] / "zylo_win11.py"))
+    with tempfile.TemporaryDirectory(prefix="lini-reminder-") as staging:
+        xml = Path(staging) / "reminder.xml"
+        xml.write_bytes(_task_xml(item, sid[0], executable, arguments))
+        result = _run_windows_tool("schtasks", "/Create", "/TN", _task_name(item.id), "/XML", str(xml))
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"Windows Task Scheduler could not create the {item.kind.lower()}. {detail}".strip())
+
+
+def cancel_reminder(reminder_id: str) -> bool:
+    task = _task_name(reminder_id)
+    if not OrganizerStore().cancel(reminder_id):
+        return False
+    # Removing the local record prevents delivery even if Windows has already removed the task.
+    try:
+        _run_windows_tool("schtasks", "/Delete", "/TN", task, "/F")
+    except RuntimeError:
+        pass
+    return True
+
+
+def run_organizer_command(prompt: str) -> str:
+    command = capture_command(prompt)
+    if command is None:
+        raise ValueError("Unknown notes or reminder command.")
+    kind, detail = command
+    if kind == "help":
+        return (
+            "Try ‘Set a timer for 10 minutes’, ‘Set an alarm at 7 AM’, or ‘Remind me tomorrow at 7 AM to revise’. "
+            "Open RAT in Chats to see your upcoming alerts. Hover over an alert to delete it."
+        )
+    store = OrganizerStore()
+    if kind == "note":
+        if not detail:
+            raise ValueError("Type ‘Note:’ followed by what you want to save.")
+        store.save_note(detail)
+        return "Saved to Quick Notes. Open Notes in Chats to view it."
+    if kind == "list":
+        upcoming = store.reminders()
+        if not upcoming:
+            return "You have no pending reminders, alarms, or timers."
+        lines = [f"• {item.kind}: {item.label} · {format_due(item.due)}" for item in upcoming[:12]]
+        if len(upcoming) > len(lines):
+            lines.append("Open RAT in Chats to see the full list.")
+        return "\n".join(lines)
+
+    skill = discover_skills().get(REMINDER_SKILL_ID)
+    if skill is None:
+        raise RuntimeError("The reminder skill is available on Windows.")
+    allowed, message = authorize_skill_execution(skill)
+    if not allowed:
+        raise RuntimeError(message)
+    kind = kind.capitalize()
+    due, label = reminder_details(kind, detail)
+    item = store.schedule(kind, label, due, register_reminder)
+    return f"{kind} set for {format_due(item.due)}."
+
+
+def show_reminder(reminder_id: str) -> int:
+    """Task Scheduler entry point, independent of the main app's tray process."""
+    if not _ID.fullmatch(reminder_id):
+        return 1
+    from PyQt6.QtCore import Qt, QTimer
+    from PyQt6.QtWidgets import QApplication, QLabel
+    import winsound
+
+    from step_desklet.win11.branding import set_zylo_app_user_model_id, zylo_app_icon
+    from step_desklet.win11.organizer_pickers import CompactDialog, primary_button
+
+    try:
+        item = OrganizerStore().claim_due(reminder_id)
+    except (OSError, sqlite3.Error):
+        return 1
+    if item is None:
+        return 0
+
+    set_zylo_app_user_model_id()
+    app = QApplication([sys.argv[0]])
+    app.setApplicationName("liNi")
+    app.setWindowIcon(zylo_app_icon())
+    dialog = CompactDialog(f"liNi {item.kind}", width=320, stay_on_top=True)
+    label = QLabel(item.label)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    dialog.content.addWidget(label)
+    due = QLabel(format_due(item.due))
+    due.setProperty("muted", True)
+    dialog.content.addWidget(due)
+    dismiss = primary_button("Dismiss")
+    dismiss.setDefault(True)
+    dismiss.clicked.connect(dialog.accept)
+    dialog.content.addWidget(dismiss, alignment=Qt.AlignmentFlag.AlignRight)
+
+    def ring():
+        try:
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        except RuntimeError:
+            pass
+
+    ring()
+    repeat = QTimer(dialog, interval=6_000)
+    repeat.timeout.connect(ring)
+    if item.kind == "Alarm":
+        repeat.start()
+    dialog.exec()
+    return 0

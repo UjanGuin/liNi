@@ -189,12 +189,25 @@ class GroqJSONGenerationError(RuntimeError):
     """Groq rejected the generated completion in JSON object mode."""
 
 
+class GroqRequestSizeError(RuntimeError):
+    """The request exceeds Groq's per-minute token allowance on its own."""
+
+    def __init__(self, limit: int, requested: int):
+        super().__init__(
+            f"Groq's token budget is too small for this request (HTTP 413, limit {limit:,}, "
+            f"requested {requested:,}). Try a shorter message or smaller attachment, or switch providers."
+        )
+        self.excess = requested - limit
+
+
 class NIMBadGatewayError(RuntimeError):
     """NVIDIA's gateway could not get a usable upstream response."""
 
 
 _RETRY_DURATION = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|[dhms])", re.IGNORECASE)
 _DURATION_UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+_TPM_LIMIT = re.compile(r"\btokens per minute\b|\bTPM\b", re.IGNORECASE)
+_GROQ_TPM_COUNTS = re.compile(r"\bLimit\s+([\d,]+)\b.*?\bRequested\s+([\d,]+)\b", re.IGNORECASE)
 
 
 def _provider_retry_delay(response: requests.Response, detail: str) -> Optional[float]:
@@ -233,6 +246,12 @@ def _api_error(response: requests.Response, provider: str) -> RuntimeError:
     status = response.status_code
     if not detail:
         detail = response.reason or "The provider returned an error."
+    if provider == "Groq" and status == 413 and _TPM_LIMIT.search(detail):
+        counts = _GROQ_TPM_COUNTS.search(re.sub(r"\s+", " ", unabridged_detail))
+        if counts:
+            limit, requested = (int(value.replace(",", "")) for value in counts.groups())
+            if requested > limit > 0:
+                return GroqRequestSizeError(limit, requested)
     if provider == "Groq" and status == 400 and (
         code == "json_validate_failed"
         or "failed to generate json" in detail.lower()
@@ -529,6 +548,7 @@ class GroqChatClient(_CloudChatClient):
         status_callback: Optional[Callable[[str], None]] = None,
         completion_budget: int = 2048,
         reasoning_effort: str = "medium",
+        history_count: int = 0,
         **_kwargs,
     ) -> str:
         if not self.api_key:
@@ -561,6 +581,10 @@ class GroqChatClient(_CloudChatClient):
         short_timeout_retried = False
         tool_retried = False
         format_retried = False
+        size_retries = 0
+        completion_cap = None
+        history_end = 1 + history_count
+        retained_messages = messages
         while True:
             if self._cancel_event.is_set():
                 raise OperationCancelledError("Operation cancelled.")
@@ -613,6 +637,35 @@ class GroqChatClient(_CloudChatClient):
                     stream = payload["stream"] = False
                     payload["response_format"] = {"type": "json_object"}
                     continue
+                if isinstance(error, GroqRequestSizeError) and size_retries < 2:
+                    budget = payload["max_completion_tokens"]
+                    excess = error.excess + 128  # Leave headroom for message framing.
+                    reduced_budget = max(min(budget, 768), budget - excess)
+                    excess -= budget - reduced_budget
+                    trim = 1
+                    while excess > 0 and trim < history_end:
+                        end = trim + 1
+                        # Keep earlier conversation turns paired.
+                        if (
+                            end < history_end
+                            and retained_messages[trim]["role"] == "user"
+                            and retained_messages[end]["role"] == "assistant"
+                        ):
+                            end += 1
+                        excess -= sum(len(row["content"].encode("utf-8")) // 4 + 4 for row in retained_messages[trim:end])
+                        trim = end
+                    if reduced_budget == budget and trim == 1:
+                        raise error
+                    if trim > 1:
+                        payload["messages"] = [*payload["messages"][:1], *payload["messages"][trim:]]
+                        retained_messages = [*retained_messages[:1], *retained_messages[trim:]]
+                        history_end -= trim - 1
+                    completion_cap = payload["max_completion_tokens"] = reduced_budget
+                    payload["reasoning_effort"] = "low"
+                    size_retries += 1
+                    if status_callback:
+                        status_callback("Retrying Groq with a smaller token budget.")
+                    continue
                 if isinstance(error, (ProviderRateLimitError, ProviderTimeoutError)):
                     wait = error.retry_after
                     if wait is None and isinstance(error, ProviderTimeoutError):
@@ -642,9 +695,7 @@ class GroqChatClient(_CloudChatClient):
                     rate_retries += 1
                     delay = error.retry_after + 1.0
                     waited += delay
-                    if isinstance(error, ProviderRateLimitError) and re.search(
-                        r"tokens per minute|\bTPM\b", str(error), re.IGNORECASE
-                    ):
+                    if isinstance(error, ProviderRateLimitError) and _TPM_LIMIT.search(str(error)):
                         payload["max_completion_tokens"] = min(payload["max_completion_tokens"], 1024)
                         payload["reasoning_effort"] = "low"
                     if status_callback:
@@ -658,8 +709,11 @@ class GroqChatClient(_CloudChatClient):
                     format_retried = True
                     payload.pop("response_format", None)
                     payload["temperature"] = 0.2
-                    payload["max_completion_tokens"] = 4096 if completion_budget >= 2048 else completion_budget
-                    payload["messages"] = list(messages) + [{
+                    retry_budget = 4096 if completion_budget >= 2048 else completion_budget
+                    if completion_cap is not None:
+                        retry_budget = min(completion_cap, retry_budget)
+                    payload["max_completion_tokens"] = retry_budget
+                    payload["messages"] = [*retained_messages, {
                         "role": "user",
                         "content": (
                             "Return exactly one valid JSON object as message text using the required action format. "
@@ -675,7 +729,7 @@ class GroqChatClient(_CloudChatClient):
 
             tool_retried = True
             payload["temperature"] = 0.2
-            payload["messages"] = list(messages) + [{
+            payload["messages"] = [*retained_messages, {
                 "role": "user",
                 "content": "Return the required JSON action as message text. Do not call or request tools.",
             }]
@@ -1338,6 +1392,7 @@ class StepAIWorker(QObject):
             *persisted,
             {"role": "user", "content": prepared_text},
         ]
+        provider_options = {"history_count": len(persisted)} if isinstance(self.client, GroqChatClient) else {}
         turn_feedback: list[dict[str, str]] = []
 
         for _ in range(step_limit):
@@ -1356,6 +1411,7 @@ class StepAIWorker(QObject):
                         temperature=response_temperature,
                         max_tokens=4096,
                         status_callback=status_callback,
+                        **provider_options,
                     )
                     break
                 except OperationCancelledError:

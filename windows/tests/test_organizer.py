@@ -1,0 +1,121 @@
+"""Local command, storage, and native scheduler boundaries for Notes & Reminders."""
+
+import io
+import json
+import time
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
+
+from step_desklet.core.chats import ChatStore
+from step_desklet.core.organizer import ORGANIZER_PROVIDER, OrganizerStore, Reminder, capture_command, reminder_details
+
+
+class OrganizerTests(unittest.TestCase):
+    def test_common_local_commands_and_times(self):
+        now = datetime(2026, 12, 2, 18).timestamp()
+        self.assertEqual(capture_command("Note: বাংলা\nsecond line"), ("note", "বাংলা\nsecond line"))
+        self.assertIsNone(capture_command("How do I set an alarm?"))
+        for command, expected_kind, delay, label in (
+            ("Start a timer for 1h 15m and 5s", "timer", 4505, "Timer"),
+            ("Remind me in 12 minutes to check the oven", "reminder", 720, "check the oven"),
+            ("Remind me to revise in 20 minutes", "reminder", 1200, "revise"),
+            ("Set an alarm at 7 AM", "alarm", 46800, "Alarm"),
+            ("Remind me tomorrow at 7 AM to revise", "reminder", 46800, "revise"),
+        ):
+            with self.subTest(command=command):
+                kind, detail = capture_command(command)
+                self.assertEqual(kind, expected_kind)
+                self.assertEqual(reminder_details(kind.capitalize(), detail, now=now), (now + delay, label))
+        for kind, detail in (("Timer", "for 0s"), ("Timer", "1m or 3m"), ("Alarm", "today at 7 AM"), ("Alarm", "at 7")):
+            with self.subTest(detail=detail), self.assertRaises(ValueError):
+                reminder_details(kind, detail, now=now)
+
+    def test_note_persists_without_entering_provider_history(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            text = "Private thought"
+            note_id = OrganizerStore(path / "organizer.db").save_note(text)
+            notes = OrganizerStore(path / "organizer.db")
+            self.assertEqual(notes.notes(), [(note_id, text)])
+            chats = ChatStore(path / "chats.db", legacy=path / "legacy.json", boot="100")
+            chat, message = chats.begin("Note: " + text, ORGANIZER_PROVIDER, "chat")
+            chats.finish(chat, message, "Note saved.", "Note saved.", ORGANIZER_PROVIDER)
+            self.assertEqual(chats.title(chat), "Notes & Reminders")
+            self.assertEqual(chats.history(chat, 8), [])
+            self.assertEqual(len(chats.messages(chat)), 2)
+            notes.delete_note(note_id)
+            self.assertEqual(notes.notes(), [])
+
+    def test_failed_registration_rolls_back_and_alert_can_only_ring_once(self):
+        with TemporaryDirectory() as folder:
+            store = OrganizerStore(Path(folder) / "organizer.db")
+            due = int(time.time()) + 120
+
+            def reject(_item):
+                raise RuntimeError("Windows scheduling failed")
+
+            with self.assertRaisesRegex(RuntimeError, "scheduling failed"):
+                store.schedule("Timer", "Tea", due, reject)
+            self.assertEqual(store.reminders(), [])
+            registrations = []
+            item = store.schedule("Timer", "Tea", due, registrations.append)
+            self.assertEqual(registrations, [item])
+            self.assertIsNone(store.claim_due(item.id, now=due - 1))
+            self.assertEqual(store.claim_due(item.id, now=due), item)
+            self.assertIsNone(store.claim_due(item.id, now=due + 1))
+            cancelled = store.schedule("Alarm", "Practice", due, registrations.append)
+            self.assertTrue(store.cancel(cancelled.id))
+            self.assertIsNone(store.claim_due(cancelled.id, now=due + 1))
+
+    def test_task_definition_stores_only_the_id_and_runs_for_the_current_user(self):
+        from step_desklet.win11.reminders import _task_xml, register_reminder
+
+        item = Reminder("a" * 32, "Alarm", "Private & <local> label", int(time.time()) + 120)
+        root = ET.fromstring(_task_xml(item, "S-1-5-21-1", Path("C:/Program Files/pythonw.exe"), [
+            "C:/Program Files/liNi/zylo_win11.py", "--show-reminder", item.id,
+        ]))
+        self.assertEqual(root.findtext(".//{*}LogonType"), "InteractiveToken")
+        self.assertEqual(root.findtext(".//{*}RunLevel"), "LeastPrivilege")
+        self.assertEqual(root.findtext(".//{*}DisallowStartIfOnBatteries"), "false")
+        start = datetime.fromisoformat(root.findtext(".//{*}StartBoundary"))
+        end = datetime.fromisoformat(root.findtext(".//{*}EndBoundary"))
+        self.assertEqual(start.timestamp(), item.due)
+        self.assertEqual(end - start, timedelta(days=1))
+        self.assertTrue(root.findtext(".//{*}Arguments").startswith('"C:/Program Files/liNi/zylo_win11.py" '))
+        self.assertNotIn(item.label, ET.tostring(root, encoding="unicode"))
+
+        def run(program, *args):
+            if program == "whoami":
+                return SimpleNamespace(returncode=0, stdout='"desktop\\me","S-1-5-21-1"')
+            self.assertEqual(args[:4], ("/Create", "/TN", "liNi-Reminder-" + item.id, "/XML"))
+            scheduled = ET.parse(args[4]).getroot()
+            self.assertTrue(scheduled.findtext(".//{*}Arguments").endswith("--show-reminder " + item.id))
+            return SimpleNamespace(returncode=0)
+
+        with patch("step_desklet.win11.reminders._run_windows_tool", side_effect=run) as native:
+            register_reminder(item)
+            self.assertEqual(native.call_count, 2)
+
+    def test_request_worker_saves_notes_without_configuring_an_ai_provider(self):
+        from step_desklet.win11.request_process import run_request_worker
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            payload = json.dumps({"operation": "organizer", "prompt": "Note: Keep this local"}) + "\n"
+            output = io.StringIO()
+            with (
+                patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(payload.encode()))),
+                patch("step_desklet.core.organizer.get_config_dir", return_value=root),
+                patch("step_desklet.core.config.read_env_keys", side_effect=AssertionError("provider configured")),
+                redirect_stdout(output),
+            ):
+                self.assertEqual(run_request_worker(), 0)
+            messages = dict(json.loads(line) for line in output.getvalue().splitlines())
+            self.assertIn("Saved to Quick Notes", messages["response"])
+            self.assertEqual(OrganizerStore(root / "organizer.sqlite3").notes()[0][1], "Keep this local")

@@ -12,6 +12,10 @@ _ICONS = {
     "sidebar": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/>',
     "compose": '<path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M10 14l1-4 7-7 3 3-7 7z"/>',
     "new": '<path d="M12 5v14M5 12h14"/>',
+    "note": '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h3"/>',
+    "bell": '<path d="M4 17h16l-2-3V9a6 6 0 1 0-12 0v5l-2 3zm6 3a2 2 0 0 0 4 0"/>',
+    "alarm": '<circle cx="12" cy="13" r="7"/><path d="M12 9v4l3 2M3 6l4-3m10 0 4 3M6 19l-1 2m13-2 1 2"/>',
+    "timer": '<circle cx="12" cy="14" r="7"/><path d="M12 10v4l3 2M9 3h6m-3 0v4m8 1 2-2"/>',
     "attach": '<path d="M21 11.5 12.3 20a5 5 0 0 1-7.1-7.1l9.2-9a3.3 3.3 0 0 1 4.7 4.7l-8.8 8.6a1.6 1.6 0 0 1-2.2-2.2l8.1-8"/>',
     "terminal": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
     "more": '<path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="3"/>',
@@ -24,6 +28,9 @@ _ICONS = {
     "retry": '<path d="M4 10a8 8 0 1 1 2 7m-2-7V5m0 5h5"/>',
     "cancel": '<path d="M6 6l12 12M6 18 18 6"/>',
     "chevron": '<path d="m6 9 6 6 6-6"/>',
+    "chevron-up": '<path d="m6 15 6-6 6 6"/>',
+    "calendar": '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/>',
+    "trash": '<path d="M4 7h16m-11 0V4h6v3M6 7l1 13h10l1-13M10 10v6m4-6v6"/>',
 }
 
 
@@ -86,6 +93,9 @@ CHAT_STYLE = """
     QPushButton:disabled, QToolButton:disabled, QComboBox:disabled { color: #777a90; }
     QPushButton#NewChat { text-align: left; background: #29243d; border-color: #3f3756; padding: 8px 10px; }
     QPushButton#NewChat:hover { background: #37304f; }
+    QPushButton#OrganizerNav { text-align: left; padding: 5px 10px; }
+    QPushButton#OrganizerNav:checked { background: #312b46; border-color: #584975; color: #f2eaff; }
+    QLabel#OrganizerTitle { color: #f2efff; font-size: 22px; font-weight: 600; }
     QToolButton#Send { background: #c3acf9; color: #191224; border-radius: 10px; }
     QToolButton#Send:hover { background: #d6c5ff; }
     QToolButton#Send:disabled { background: #303247; }
@@ -120,9 +130,10 @@ TRANSCRIPT_STYLE = """
         overflow-anchor: none; }
     #transcript { width: min(100%, 850px); margin: 0 auto; padding: 34px 28px 24px; }
     .live-turn { display: flow-root; min-height: calc(100vh - 40px); }
-    .thinking { display: flex; align-items: center; gap: 10px; color: #cfcede; margin: 14px 0 24px; }
-    .thinking-dots { display: inline-flex; gap: 4px; }
-    .thinking-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--accent-0);
+    .thinking { color: #cfcede; margin: 14px 0 24px; }
+    .thinking-inline { white-space: nowrap; }
+    .thinking-dots { display: inline-flex; gap: 2px; margin-left: 2px; vertical-align: .08em; }
+    .thinking-dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--accent-0);
         animation: thinking-pulse 1.15s ease-in-out infinite; }
     .thinking-dots i:nth-child(2) { background: var(--accent-1); animation-delay: -.18s; }
     .thinking-dots i:nth-child(3) { background: var(--accent-2); animation-delay: -.36s; }
@@ -137,6 +148,8 @@ TRANSCRIPT_STYLE = """
     ::-webkit-scrollbar-thumb { background: #44465b; border-radius: 6px; border: 2px solid #14161f; }
     article { margin-bottom: 28px; overflow-wrap: anywhere; }
     .user { margin-left: auto; width: fit-content; max-width: 82%; }
+    .attachment-previews { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; margin: 0 0 7px; }
+    .attachment-previews img { display: block; border-radius: 11px; }
     .user .message-body { background: var(--chat-bubble); color: var(--chat-ink); border-radius: 19px;
         padding: 9px 15px; }
     .answer .message-body { font-family: "Segoe UI", sans-serif; font-size: 16px; }
@@ -167,7 +180,8 @@ FALLBACK_TRANSCRIPT_STYLE = """
     body { font-family: "Segoe UI"; font-size: 15px; }
     div.reply-text { font-family: "Segoe UI"; font-size: 16px; }
     p.provider { color: #b3a1d9; font-size: 12px; font-weight: 600; margin-top: 18px; margin-bottom: 8px; }
-    p.thinking { color: #cfcede; margin: 14px 0 24px 32px; }
+    p.thinking { color: #cfcede; margin: 14px 0 24px; }
+    p.attachment-previews { margin: 7px 2px 5px 0; }
     p.actions { margin-top: 7px; margin-bottom: 16px; }
     h1, h2, h3, h4 { color: #faf7ff; }
     a { color: #d0baff; }

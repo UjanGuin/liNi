@@ -352,7 +352,177 @@ class VoiceAndChatsTests(unittest.TestCase):
             desklet._request.outcome.emit("response", "Extracted the notes.")
             self.assertIn("science notes.txt", window.viewer.toPlainText())
 
+    def test_organizer_sections_are_under_search_and_switch_with_motion(self):
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+
+        from step_desklet.win11.chat_window import ChatsWindow
+        from step_desklet.win11.desklet import ZyloDeskletWindow
+
+        profile = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, APPDATA=profile, LOCALAPPDATA=profile))
+        self.enterContext(patch("step_desklet.win11.chat_window.QWebEngineView", None))
+        desklet = ZyloDeskletWindow()
+        self.addCleanup(desklet.close)
+        desklet.chat_store = ChatStore()
+        window = ChatsWindow(desklet)
+        self.addCleanup(window.close)
+        window.show()
+        window.workspace.motion_enabled = True
+        sections = window._organizer_buttons
+        self.assertEqual([button.text() for button in sections], ["Notes", "RAT"])
+        self.assertLess(window.new.y(), window.search.y())
+        self.assertLess(window.search.y(), sections[0].y())
+        sections[0].click()
+        self.assertIs(window._main_pages.currentWidget(), window._organizer_page)
+        self.assertIsNotNone(window._organizer_page.graphicsEffect())
+        fade = window._organizer_fade
+        fade.setCurrentTime(fade.duration())
+        self.assertIsNone(window._organizer_page.graphicsEffect())
+        notes = window._organizer_panel.currentWidget()
+        notes.draft.setPlainText("Captured locally")
+        QTest.keyClick(notes.draft, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(notes.store.notes()[0][1], "Captured locally")
+        sections[1].click()
+        rat = window._organizer_panel.currentWidget()
+        self.assertEqual([rat.tabText(index) for index in range(3)], ["Reminders", "Alarms", "Timers"])
+        self.assertEqual([button.isChecked() for button in sections], [False, True])
+        window.new.click()
+        self.assertIs(window._main_pages.currentWidget(), window._conversation_page)
+        window.workspace.motion_enabled = False
+        sections[0].click()
+        self.assertIsNone(window._organizer_page.graphicsEffect())
+        notes.title.setText("Updated title")
+        notes.save.click()
+        self.assertEqual(notes.store.notes()[0][1], "Updated title\nCaptured locally")
+
+    def test_rat_fields_open_compact_calendar_or_digital_clock_and_rows_delete(self):
+        import time
+
+        from PyQt6.QtCore import QDate, QEvent, QTimer, Qt
+        from PyQt6.QtGui import QFocusEvent
+        from PyQt6.QtWidgets import QWidget
+
+        from step_desklet.win11.organizer_dialog import OrganizerPanel
+        from step_desklet.win11.organizer_pickers import CalendarDialog, ClockDialog
+
+        profile = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, APPDATA=profile))
+        host = QWidget()
+        panel = OrganizerPanel(host)
+        self.addCleanup(host.close)
+        host.resize(620, 390)
+        panel.resize(host.size())
+        host.show()
+        panel.setCurrentIndex(1)
+        alarm = panel.rat.widget(1)
+        panel.rat.setCurrentWidget(alarm)
+        date = QDate.currentDate().addDays(2)
+        observed = []
+
+        def choose_date():
+            dialog = self.app.activeModalWidget()
+            observed.append((type(dialog), dialog.width()))
+            if isinstance(dialog, CalendarDialog):
+                dialog.calendar.setSelectedDate(date)
+                dialog.calendar.clicked.emit(date)
+            elif dialog is not None:
+                dialog.reject()
+
+        def choose_clock():
+            dialog = self.app.activeModalWidget()
+            if isinstance(dialog, ClockDialog):
+                observed.append((type(dialog), len(dialog.digits)))
+                for digit, value in zip(dialog.digits, (12, 23, 34)):
+                    digit.setValue(value if digit.maximum() >= value else 0)
+                dialog.accept()
+            elif dialog is not None:
+                dialog.reject()
+
+        QTimer.singleShot(0, choose_date)
+        alarm.date_field.click()
+        self.assertEqual(observed.pop(), (CalendarDialog, 318))
+        self.assertEqual(alarm.date, date)
+        QTimer.singleShot(0, choose_clock)
+        alarm.clock_field.click()
+        self.assertEqual(observed.pop(), (ClockDialog, 2))
+        self.assertEqual(alarm.clock_field.text(), "12:23")
+        timer = panel.rat.widget(2)
+        panel.rat.setCurrentWidget(timer)
+        QTimer.singleShot(0, choose_clock)
+        timer.duration_field.click()
+        self.assertEqual(observed.pop(), (ClockDialog, 3))
+        self.assertEqual(timer.duration_field.text(), "12:23:34")
+        item = timer.store.schedule("Timer", "Review", int(time.time()) + 400, lambda _: None)
+        timer._refresh_reminders()
+        row = timer.rows[0]
+        self.assertEqual(row.delete_visibility.opacity(), 0)
+        self.app.sendEvent(row.trash, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
+        self.assertEqual(row.delete_visibility.opacity(), 1)
+        with patch("step_desklet.win11.request_process.DeskletRequest.start_request", autospec=True) as start:
+            row.trash.click()
+            self.assertEqual(start.call_args.args[1]["cancel_reminder"], item.id)
+
+    def test_clock_digits_scroll_without_selection_and_done_is_centered(self):
+        from PyQt6.QtCore import QPoint, QPointF, Qt
+        from PyQt6.QtGui import QWheelEvent
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QWidget
+
+        from step_desklet.win11.organizer_pickers import ClockDialog
+
+        anchor = QWidget()
+        for duration, values in ((False, (23, 20)), (True, (1, 20, 59))):
+            with self.subTest(duration=duration):
+                dialog = ClockDialog(anchor, values, duration=duration)
+                dialog.show()
+                self.app.processEvents()
+                done = dialog.content.itemAt(dialog.content.count() - 1).widget()
+                x = done.mapTo(dialog, done.rect().center()).x()
+                self.assertLessEqual(abs(x - dialog.rect().center().x()), 1)
+                self.assertFalse(dialog.digits[0].hasFocus())
+                for digit in dialog.digits:
+                    QTest.mouseDClick(digit, Qt.MouseButton.LeftButton)
+                    self.assertEqual(digit.textInteractionFlags(), Qt.TextInteractionFlag.NoTextInteraction)
+                    self.assertFalse(digit.hasSelectedText())
+
+                digit = dialog.digits[-1] if duration else dialog.digits[0]
+                point = digit.rect().center()
+                for delta, expected in ((60, digit.maximum()), (60, 0), (-120, digit.maximum())):
+                    wheel = QWheelEvent(
+                        QPointF(point), QPointF(digit.mapToGlobal(point)), QPoint(), QPoint(0, delta),
+                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False,
+                    )
+                    self.app.sendEvent(digit, wheel)
+                    self.assertTrue(wheel.isAccepted())
+                    self.assertEqual(digit.value(), expected)
+                QTest.keyClick(digit, Qt.Key.Key_Up)
+                self.assertEqual(digit.text(), "00")
+                dialog.close()
+
+    def test_note_command_uses_local_worker_and_does_not_request_a_cloud_title(self):
+        from step_desklet.win11.chat_window import ChatsWindow
+        from step_desklet.win11.desklet import ZyloDeskletWindow
+
+        profile = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, APPDATA=profile, LOCALAPPDATA=profile))
+        self.enterContext(patch("step_desklet.win11.chat_window.QWebEngineView", None))
+        desklet = ZyloDeskletWindow()
+        self.addCleanup(desklet.close)
+        desklet.chat_store = ChatStore()
+        window = ChatsWindow(desklet)
+        self.addCleanup(window.close)
+        with patch("step_desklet.win11.request_process.DeskletRequest.start_request", autospec=True) as start:
+            window.composer.setPlainText("Note: My private note")
+            window._send()
+            self.assertEqual(start.call_args.args[1]["operation"], "organizer")
+            desklet._request.outcome.emit("response", "Saved to Quick Notes.")
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(desklet.chat_store.history(window._chat_id, 8), [])
+
     def test_image_upload_requires_vision_and_closing_chat_unloads_it(self):
+        from PyQt6.QtCore import QMimeData, QUrl
+        from step_desklet.core.config import get_settings_file, write_json_file
         from step_desklet.win11.chat_window import ChatsWindow
         from step_desklet.win11.desklet import ZyloDeskletWindow
 
@@ -367,26 +537,76 @@ class VoiceAndChatsTests(unittest.TestCase):
         window.show()
         picture = Path(profile) / "photo.png"
         picture.write_bytes(b"png example")
-        with patch("step_desklet.win11.chat_window.vision_ready", return_value=False):
-            window._add_attachment_paths([str(picture)])
-        self.assertFalse(window._draft_files)
-        self.assertIn("Download", window.attachment_status.text())
-        with patch("step_desklet.win11.chat_window.vision_ready", return_value=True):
-            window._add_attachment_paths([str(picture)])
-        local = {"model": "qwen", "port": 12345, "key": "example"}
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(picture))])
+        local = {"model": "glm", "port": 12345, "key": "example"}
         with (
-            patch.object(window._vision, "start", return_value=local),
+            patch("step_desklet.win11.chat_window.vision_ready", side_effect=lambda model: model == "glm"),
+            patch.object(window._vision, "start", return_value=local) as launch,
             patch("step_desklet.win11.request_process.DeskletRequest.start_request", autospec=True) as start,
         ):
+            self.assertFalse(window.composer.canInsertFromMimeData(mime))
+            self.assertNotIn(".png", window._attachment_suffixes())
+            window.composer.insertFromMimeData(mime)
+            self.assertFalse(window._draft_files)
+            self.assertIn("Download", window.attachment_status.text())
+            write_json_file(get_settings_file(), {"visionModel": "glm"})
+            self.assertTrue(window.composer.canInsertFromMimeData(mime))
+            window.composer.insertFromMimeData(mime)
+            write_json_file(get_settings_file(), {"visionModel": "qwen"})
+            self.assertFalse(window._submit_chat("Describe the attached images."))
+            launch.assert_not_called()
+            start.assert_not_called()
+            write_json_file(get_settings_file(), {"visionModel": "glm"})
             window.send.click()
+            launch.assert_called_once_with("glm")
             payload = start.call_args.args[1]
             self.assertEqual(payload["vision"], local)
             self.assertEqual(payload["prompt"], "Describe the attached images.")
-            self.assertEqual(desklet._chat_turn[2], "vision-qwen")
+            self.assertEqual(desklet._chat_turn[2], "vision-glm")
         with patch.object(window._vision, "unload", wraps=window._vision.unload) as unload:
             window.close()
             unload.assert_called_once()
         self.assertIsNone(desklet._chat_turn)
+
+    def test_chat_shows_rounded_image_preview_from_saved_attachment(self):
+        import base64
+        import re
+
+        from PyQt6.QtGui import QColor, QImage
+        from step_desklet.core.chat_files import import_attachments
+        from step_desklet.win11.chat_window import ChatsWindow
+        from step_desklet.win11.desklet import ZyloDeskletWindow
+
+        profile = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, APPDATA=str(profile), LOCALAPPDATA=str(profile)))
+        self.enterContext(patch("step_desklet.win11.chat_window.QWebEngineView", None))
+        desklet = ZyloDeskletWindow()
+        self.addCleanup(desklet.close)
+        store = desklet.chat_store = ChatStore()
+        image_path = profile / "photo.png"
+        image = QImage(248, 480, QImage.Format.Format_RGB32)
+        image.fill(QColor("#8864ab"))
+        self.assertTrue(image.save(str(image_path)))
+        document = profile / "note.txt"
+        document.write_text("Attachment text", encoding="utf-8")
+        chat, message = store.begin("Explain the image.", "vision-qwen", "chat")
+        import_attachments(store.path, chat, message, [str(image_path), str(document)], [], lambda _: None, local_vision=True)
+        store.finish(chat, message, "A reply", "A reply", "vision-qwen")
+        image_path.unlink()
+        window = ChatsWindow(desklet)
+        self.addCleanup(window.close)
+        window.show()
+        for web in (False, True):
+            markup = window._render_markup(store.messages(chat), pending=False, math=web)
+            self.assertLess(markup.index('class="attachment-previews"'), markup.index("Explain the image."))
+            png = re.search(r'attachment-previews[^<]*(?:<a[^>]*></a>)?<img src="data:image/png;base64,([^"]+)"', markup)
+            self.assertIsNotNone(png)
+            preview = QImage.fromData(base64.b64decode(png[1]))
+            self.assertEqual((preview.width(), preview.height()), (188, 188))
+            self.assertEqual(preview.pixelColor(0, 0).alpha(), 0)
+            self.assertGreater(preview.pixelColor(95, 95).alpha(), 0)
+            self.assertIn("note.txt", markup)
 
     def test_command_log_shows_live_output_for_the_selected_chat(self):
         from PyQt6.QtWidgets import QToolButton
@@ -670,18 +890,21 @@ class VoiceAndChatsTests(unittest.TestCase):
             self.assertTrue(window.progress.isHidden())
 
             for status, expected in (
-                ("Searching web: sample query", "Searching…"),
-                ("Running skill (find-file): Searching local folders.", "Searching…"),
-                ("Running skill (installed-apps): Checking installed Windows apps.", "Searching…"),
-                ("Executing: list files", "Executing…"),
-                ("Running skill (media-controls): Set volume", "Executing…"),
-                ("Opening sample.txt.", "Executing…"),
+                ("Searching web: sample query", "Searching"),
+                ("Running skill (find-file): Searching local folders.", "Searching"),
+                ("Running skill (installed-apps): Checking installed Windows apps.", "Searching"),
+                ("Executing: list files", "Executing"),
+                ("Running skill (media-controls): Set volume", "Executing"),
+                ("Opening sample.txt.", "Executing"),
+                ("Loading the local vision model.", "Loading Vision"),
+                ("Analyzing images with local Vision.", "Analyzing Images"),
                 ("Thinking...", "Thinking"),
             ):
                 with self.subTest(status=status):
                     desklet._request.status.emit(status)
                     self.assertEqual(viewer._thinking_block.text(), expected)
-                    self.assertIn(f">{expected}</p>", window._render_markup(store.messages(chat), pending=True, math=True))
+                    markup = window._render_markup(store.messages(chat), pending=True, math=True)
+                    self.assertIn(f'>{expected}<span class="thinking-dots"', markup)
 
             desklet.chat_preview.emit("partial", "Here is the **streaming** reply.")
             QTest.qWait(100)

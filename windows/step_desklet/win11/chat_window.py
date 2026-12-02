@@ -4,6 +4,7 @@ import html
 import json
 import os
 import re
+import sqlite3
 from collections import deque
 from functools import lru_cache
 from math import ceil
@@ -27,14 +28,19 @@ from step_desklet.core.config import DEFAULT_CHAT_BUBBLE_COLOR, PROVIDER_LABELS,
 from step_desklet.core.assistant_context import WRITING_TASKS, writing_task_for_source
 from step_desklet.core.chat_files import MAX_TURN_BYTES
 from step_desklet.core.document_extract import IMAGE_SUFFIXES, MAX_FILES, SUPPORTED_SUFFIXES, inspect_attachment
+from step_desklet.core.organizer import ORGANIZER_PROVIDER
 from step_desklet.win11.branding import zylo_app_icon
 from step_desklet.win11.chat_motion import ChatWorkspace, REPLY_REVEAL_MS, SEND_TRANSITION_MS
 from step_desklet.win11.chat_style import (
     CHAT_STYLE, FALLBACK_TRANSCRIPT_STYLE, TRANSCRIPT_STYLE, action_icon, action_image, icon_pixmap,
 )
+from step_desklet.win11.chat_thumbnails import THUMBNAIL_SIZE, attachment_thumbnail
+from step_desklet.win11.organizer_dialog import OrganizerPanel, SECTIONS
 from step_desklet.win11.request_process import DeskletRequest
 from step_desklet.win11.vision import VISION_READY_STATUS, VisionServer
 from step_desklet.win11.vision_models import MODELS, vision_ready
+
+IMAGE_DOWNLOAD_REQUIRED = "Download the selected model in Setup → Vision to attach images."
 
 try:
     from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
@@ -272,7 +278,12 @@ class ChatTranscript(QTextBrowser):
     def _latest_top(self):
         if not self._bubble_blocks:
             return 0
-        bounds = self.document().documentLayout().blockBoundingRect(self._bubble_blocks[-1])
+        block = self._bubble_blocks[-1]
+        previous = block.previous()
+        first = previous.begin().fragment() if previous.isValid() else None
+        if first is not None and first.isValid() and "lini-image-previews" in first.charFormat().anchorNames():
+            block = previous
+        bounds = self.document().documentLayout().blockBoundingRect(block)
         return max(0, int(bounds.top() - 16))
 
     def _pad_for_latest(self):
@@ -409,14 +420,16 @@ class ChatTranscript(QTextBrowser):
             if self.prompt_started is not None:
                 self._paint_reveal(painter, prompt_rect, self.prompt_started, SEND_TRANSITION_MS)
             if self._thinking_block:
-                bounds = layout.blockBoundingRect(self._thinking_block)
-                line = self._thinking_block.layout().lineAt(0)
+                block = self._thinking_block
+                bounds = layout.blockBoundingRect(block)
+                text_end = len(block.text())
+                line = block.layout().lineAt(0)
                 if line.isValid():
-                    text = line.naturalTextRect()
+                    x, _ = line.cursorToX(text_end)
                     painter.setPen(Qt.PenStyle.NoPen)
                     self.workspace.paint_thinking(painter, QPointF(
-                        bounds.left() + text.left() - offset_x - 24,
-                        bounds.top() + text.center().y() - offset_y + 1,
+                        bounds.left() + x - offset_x + 4,
+                        bounds.top() + line.y() + line.ascent() - offset_y - 1,
                     ))
             if self._reply_block and self.reply_started is not None:
                 top = max(0, layout.blockBoundingRect(self._reply_block).top() - offset_y)
@@ -430,8 +443,9 @@ class ChatComposer(QPlainTextEdit):
     focus_changed = pyqtSignal(bool)
     files_added = pyqtSignal(list)
 
-    def __init__(self):
+    def __init__(self, can_attach):
         super().__init__()
+        self._can_attach = can_attach
         self._preedit = ""
         self.setTabChangesFocus(True)
 
@@ -444,7 +458,10 @@ class ChatComposer(QPlainTextEdit):
         return [url.toLocalFile() for url in source.urls() if url.isLocalFile()]
 
     def canInsertFromMimeData(self, source):
-        return bool(self._files(source)) or super().canInsertFromMimeData(source)
+        paths = self._files(source)
+        if paths:
+            return self._can_attach(paths)
+        return super().canInsertFromMimeData(source)
 
     def insertFromMimeData(self, source):
         paths = self._files(source)
@@ -513,6 +530,7 @@ class ChatsWindow(QMainWindow):
         self._vision.failed.connect(self._vision_failed)
         self._terminal_dialog = None
         self._terminal_chat = None
+        self._organizer_page = None
         self.setWindowTitle("liNi Chats")
         self.setWindowIcon(zylo_app_icon())
         self.resize(1160, 780)
@@ -567,7 +585,8 @@ class ChatsWindow(QMainWindow):
         self._sidebar_animation.valueChanged.connect(self._sidebar_pane.setFixedWidth)
         self._sidebar_animation.finished.connect(self._finish_sidebar_slide)
 
-        conversation = QWidget()
+        self._main_pages = QStackedWidget()
+        conversation = self._conversation_page = QWidget()
         right = QVBoxLayout(conversation)
         right.setContentsMargins(0, 0, 0, 16)
         right.setSpacing(0)
@@ -588,7 +607,14 @@ class ChatsWindow(QMainWindow):
         )
         self._send_animation.valueChanged.connect(self._move_sent_composer)
         self._send_animation.finished.connect(self._finish_send_animation)
-        container.addWidget(conversation)
+        self._organizer_fade = QVariantAnimation(
+            self, startValue=0.30, endValue=1.0, duration=180,
+            easingCurve=QEasingCurve(QEasingCurve.Type.OutCubic),
+        )
+        self._organizer_fade.valueChanged.connect(self._update_organizer_fade)
+        self._organizer_fade.finished.connect(self._finish_organizer_fade)
+        self._main_pages.addWidget(conversation)
+        container.addWidget(self._main_pages)
         container.setSizes([self._sidebar_width, 922])
         container.setStretchFactor(0, 0)
         container.setStretchFactor(1, 1)
@@ -631,6 +657,19 @@ class ChatsWindow(QMainWindow):
         self.search.setAccessibleName("Search chats")
         self.search.textChanged.connect(self._refresh_list)
         left.addWidget(self.search)
+        self._organizer_buttons = []
+        organizer_links = QVBoxLayout()
+        organizer_links.setSpacing(2)
+        for index, (section, icon) in enumerate(zip(SECTIONS, ("note", "bell"))):
+            button = QPushButton(action_icon(icon), section, checkable=True)
+            button.setObjectName("OrganizerNav")
+            if section == "RAT":
+                button.setToolTip("Reminders, alarms, and timers")
+                button.setAccessibleName("RAT — Reminders, alarms, and timers")
+            button.clicked.connect(lambda _checked, page=index: self._show_organizer(page))
+            self._organizer_buttons.append(button)
+            organizer_links.addWidget(button)
+        left.addLayout(organizer_links)
         history = QLabel("Conversations")
         history.setObjectName("HistoryLabel")
         left.addWidget(history)
@@ -675,6 +714,61 @@ class ChatsWindow(QMainWindow):
         self.chat_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         row.addWidget(self.chat_menu)
         return header
+
+    def _show_organizer(self, index):
+        if self._organizer_page is None:
+            page = QFrame()
+            page.setObjectName("OrganizerPage")
+            try:
+                self._organizer_panel = OrganizerPanel(page)
+            except (OSError, sqlite3.Error) as error:
+                self._organizer_buttons[index].setChecked(False)
+                QMessageBox.warning(self, "Notes & Reminders", str(error))
+                return
+            self._organizer_panel.tabBar().hide()
+            layout = QVBoxLayout(page)
+            layout.setContentsMargins(20, 15, 20, 14)
+            header = QHBoxLayout()
+            self._organizer_title = QLabel()
+            self._organizer_title.setObjectName("OrganizerTitle")
+            header.addWidget(self._organizer_title, 1)
+            back = QPushButton("Back to chat")
+            back.clicked.connect(self._show_conversation)
+            header.addWidget(back)
+            layout.addLayout(header)
+            layout.addWidget(self._organizer_panel, 1)
+            self._organizer_page = page
+            self._main_pages.addWidget(page)
+
+        for number, button in enumerate(self._organizer_buttons):
+            button.setChecked(number == index)
+        if self._main_pages.currentWidget() == self._organizer_page and self._organizer_panel.currentIndex() == index:
+            return
+        self._finish_send_animation()
+        self._finish_organizer_fade()
+        self._organizer_panel.setCurrentIndex(index)
+        self._organizer_title.setText(SECTIONS[index])
+        self._main_pages.setCurrentWidget(self._organizer_page)
+        if self.workspace.motion_enabled and self.isVisible():
+            effect = QGraphicsOpacityEffect(self._organizer_page, opacity=0.30)
+            self._organizer_page.setGraphicsEffect(effect)
+            self._organizer_fade.start()
+
+    def _update_organizer_fade(self, opacity):
+        if self._organizer_page is not None and (effect := self._organizer_page.graphicsEffect()) is not None:
+            effect.setOpacity(opacity)
+
+    def _finish_organizer_fade(self):
+        self._organizer_fade.stop()
+        if self._organizer_page is not None:
+            self._organizer_page.setGraphicsEffect(None)
+
+    def _show_conversation(self):
+        self._finish_organizer_fade()
+        self._main_pages.setCurrentWidget(self._conversation_page)
+        for button in self._organizer_buttons:
+            button.setChecked(False)
+        self.composer.setFocus()
 
     def _show_terminal(self):
         if self._terminal_dialog is None:
@@ -861,7 +955,7 @@ class ChatsWindow(QMainWindow):
         self.edit_bar.hide()
         frame.addWidget(self.edit_bar)
 
-        self.composer = ChatComposer()
+        self.composer = ChatComposer(self._can_attach_paths)
         self.composer.setPlaceholderText("Ask liNi")
         self.composer.setAccessibleName("Message liNi")
         self.composer.setToolTip("Enter to send · Shift+Enter for a new line")
@@ -895,7 +989,7 @@ class ChatsWindow(QMainWindow):
         controls.addWidget(self.writing)
         controls.addStretch()
         self.attach = self._button("attach", "Attach files")
-        self.attach.setToolTip("Attach files. Image replies use local Vision. Documents use the selected provider.")
+        self.attach.setToolTip("Attach files. Images require the selected model to be downloaded in Setup → Vision.")
         self.attach.clicked.connect(self._choose_attachments)
         controls.addWidget(self.attach)
         if voice:
@@ -981,6 +1075,7 @@ class ChatsWindow(QMainWindow):
         self._select(None)
 
     def _select(self, chat):
+        self._show_conversation()
         if self.desklet._busy:
             return
         self._finish_send_animation()
@@ -1039,8 +1134,12 @@ class ChatsWindow(QMainWindow):
                 options["attachments"] = tuple(item["path"] for item in attachments if "path" in item)
                 options["reused_files"] = tuple(item["id"] for item in attachments if "id" in item)
                 if self._has_images(attachments):
+                    model = self._ready_vision_model()
+                    if model is None:
+                        self._set_attachment_status(IMAGE_DOWNLOAD_REQUIRED)
+                        return False
                     try:
-                        options["vision"] = self._vision.start(load_settings_config()["visionModel"])
+                        options["vision"] = self._vision.start(model)
                     except (OSError, RuntimeError) as error:
                         message = str(error) if isinstance(error, RuntimeError) else "Local Vision could not start. Check Setup → Vision."
                         self._set_attachment_status(message)
@@ -1061,8 +1160,9 @@ class ChatsWindow(QMainWindow):
         self._chat_id = active
         if fresh and self.desklet._chat_turn and "vision" not in options:
             chat, message, provider, _ = self.desklet._chat_turn
-            self._title_candidate = (chat, message, self.store.title(chat), prompt,
-                                     self.desklet.provider_request_options(provider))
+            if provider != ORGANIZER_PROVIDER:
+                self._title_candidate = (chat, message, self.store.title(chat), prompt,
+                                         self.desklet.provider_request_options(provider))
         if clear_draft:
             self.composer.clear()
         if files is None and writing_task is None:
@@ -1075,10 +1175,24 @@ class ChatsWindow(QMainWindow):
         return True
 
     def _choose_attachments(self):
-        suffixes = SUPPORTED_SUFFIXES if vision_ready(load_settings_config()["visionModel"]) else SUPPORTED_SUFFIXES - IMAGE_SUFFIXES
+        suffixes = self._attachment_suffixes()
         patterns = " ".join("*" + suffix for suffix in sorted(suffixes))
         paths, _ = QFileDialog.getOpenFileNames(self, "Attach files", "", f"Supported files ({patterns})")
         self._add_attachment_paths(paths)
+
+    @staticmethod
+    def _ready_vision_model():
+        model = load_settings_config()["visionModel"]
+        return model if vision_ready(model) else None
+
+    def _attachment_suffixes(self):
+        return SUPPORTED_SUFFIXES if self._ready_vision_model() else SUPPORTED_SUFFIXES - IMAGE_SUFFIXES
+
+    def _can_attach_paths(self, paths):
+        if self.desklet._busy or self._editing_task is not None:
+            return False
+        suffixes = self._attachment_suffixes()
+        return any(Path(path).suffix.lower() in suffixes for path in paths)
 
     def _set_attachment_status(self, text):
         self.attachment_status.setText(text)
@@ -1105,6 +1219,8 @@ class ChatsWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._vision.unload()
+        if self._organizer_page is not None:
+            self._organizer_panel.shutdown()
         super().closeEvent(event)
 
     def _add_attachment_paths(self, paths):
@@ -1113,7 +1229,7 @@ class ChatsWindow(QMainWindow):
         total = sum(file["size"] for file in self._draft_files)
         existing = {os.path.normcase(file["path"]) for file in self._draft_files if "path" in file}
         errors = []
-        ready_for_images = vision_ready(load_settings_config()["visionModel"])
+        suffixes = self._attachment_suffixes()
         for raw in paths:
             path = Path(raw)
             try:
@@ -1124,8 +1240,9 @@ class ChatsWindow(QMainWindow):
                 if len(self._draft_files) >= MAX_FILES:
                     errors.append(f"Attach up to {MAX_FILES} files per message.")
                     break
-                if path.suffix.lower() in IMAGE_SUFFIXES and not ready_for_images:
-                    raise ValueError("Download the selected model in Setup → Vision to attach images.")
+                suffix = path.suffix.lower()
+                if suffix in IMAGE_SUFFIXES and suffix not in suffixes:
+                    raise ValueError(IMAGE_DOWNLOAD_REQUIRED)
                 size = inspect_attachment(path)
                 if total + size > MAX_TURN_BYTES:
                     raise ValueError("The selected files exceed the combined 160 MB limit.")
@@ -1364,6 +1481,11 @@ class ChatsWindow(QMainWindow):
                 self._editing = (value["chat"], value["id"])
                 self._editing_task = writing_task_for_source(value["source"])
                 self._draft_files = list(value.get("attachments", []))
+                if self._has_images(self._draft_files) and self._ready_vision_model() is None:
+                    self._draft_files = [
+                        file for file in self._draft_files if Path(file["name"]).suffix.lower() not in IMAGE_SUFFIXES
+                    ]
+                    self._set_attachment_status(IMAGE_DOWNLOAD_REQUIRED)
                 self._render_attachment_rows()
                 self.edit_bar.show()
                 self.composer.setPlainText(value["text"])
@@ -1405,12 +1527,29 @@ class ChatsWindow(QMainWindow):
             for number, code in enumerate(re.findall(fence + r"[^\n]*\n([\s\S]*?)" + fence, text), 1):
                 actions.append(self._action_link(f"/code/{ident}/{number}", "copy", f"Copy code {number}", "copy", code, math=math))
         bubble_style = ""
+        previews = ""
         if user:
             prompt = html.escape(text).replace("\n", "<br>")
+            images = []
             for attachment in message.get("attachments", []):
                 name = html.escape(attachment["name"])
+                if Path(attachment["name"]).suffix.lower() in IMAGE_SUFFIXES and attachment.get("digest"):
+                    try:
+                        thumbnail = attachment_thumbnail(self.store.path, attachment["id"], attachment["digest"])
+                    except (OSError, sqlite3.Error):
+                        thumbnail = ""
+                    if thumbnail:
+                        images.append(
+                            f'<img src="data:image/png;base64,{thumbnail}" alt="{name}" title="{name}" '
+                            f'width="{THUMBNAIL_SIZE}" height="{THUMBNAIL_SIZE}">'
+                        )
+                        continue
                 prompt += f"<br><small>Attachment · {name}</small>"
             bubble_style = f' style="--chat-bubble:{self.viewer.bubble_color.name()};--chat-ink:{self._bubble_ink}"'
+            if images:
+                separator = "" if math else "&nbsp;"
+                anchor = "" if math else '<a name="lini-image-previews"></a>'
+                previews = f'<p class="attachment-previews" align="right">{anchor}{separator.join(images)}</p>'
             body = (f'<p style="margin:14px 18px 11px 50px;color:{self._bubble_ink}">'
                     f'<a name="zylo-user-message"></a>{prompt}</p>' if not math else prompt)
         else:
@@ -1433,7 +1572,7 @@ class ChatsWindow(QMainWindow):
                 bubble_style = f' style="animation-delay:-{int(elapsed_ms)}ms"'
         footer = f'<p class="actions"{align}>{" ".join(actions)} {badge}</p>' if actions or badge else ""
         body_class = "message-body" if user else "message-body reply-text"
-        return f'<article class="{role}"{bubble_style}>{author}<div class="{body_class}">{body}</div>{footer}</article>'
+        return f'<article class="{role}"{bubble_style}>{author}{previews}<div class="{body_class}">{body}</div>{footer}</article>'
 
     def _render_markup(self, messages, *, pending, math=False):
         parts = []
@@ -1449,10 +1588,14 @@ class ChatsWindow(QMainWindow):
                        "provider": messages[-1]["provider"], "source": None}
             parts.append(self._message_markup(preview, math=math, live_reply=True))
         elif pending:
-            indicator = ('<span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>'
-                         if math else '<a name="lini-thinking"></a>')
             activity = self.desklet.chat_activity if self._current_turn_pending() else "Thinking"
-            parts.append(f'<p class="thinking">{indicator}{activity}</p>')
+            activity = html.escape(activity.rstrip(".…"))
+            if math:
+                dots = '<span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>'
+                activity = f'<span class="thinking-inline">{activity}{dots}</span>'
+            else:
+                activity = f'<a name="lini-thinking"></a>{activity}'
+            parts.append(f'<p class="thinking">{activity}</p>')
         if live:
             parts.append("</section>")
         return "".join(parts)
@@ -1626,6 +1769,7 @@ class ChatsWindow(QMainWindow):
 
     def hideEvent(self, event):
         self._finish_send_animation()
+        self._finish_organizer_fade()
         if self._sidebar_animation.state() == QVariantAnimation.State.Running:
             self._sidebar_animation.stop()
             self._finish_sidebar_slide()

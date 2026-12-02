@@ -136,3 +136,27 @@ class VisionTests(unittest.TestCase):
             server.unload()
             cpu.kill.assert_called_once()
             self.assertIsNone(server.process)
+
+    def test_switching_model_restarts_the_server_with_the_matching_projector(self):
+        from PyQt6.QtWidgets import QApplication
+
+        app = QApplication.instance() or QApplication([])
+        server = VisionServer(app)
+        self.addCleanup(server.unload)
+        qwen, glm = Mock(), Mock()
+        qwen.poll.return_value = glm.poll.return_value = None
+        with (
+            patch("step_desklet.win11.vision.vision_ready", return_value=True),
+            patch("step_desklet.win11.vision.vulkan_available", return_value=False),
+            patch("step_desklet.win11.vision.subprocess.Popen", side_effect=[qwen, glm]) as spawn,
+            patch("step_desklet.win11.request_process._open_request_job", side_effect=OSError),
+        ):
+            first = server.start("qwen")
+            self.assertEqual(server.start("qwen"), first)
+            second = server.start("glm")
+            self.assertEqual(second["model"], "glm")
+            qwen.kill.assert_called_once()
+            self.assertEqual(spawn.call_count, 2)
+            command = spawn.call_args.args[0]
+            for flag in ("--model", "--mmproj"):
+                self.assertEqual(Path(command[command.index(flag) + 1]).parent.name, "glm")

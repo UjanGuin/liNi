@@ -10,6 +10,7 @@ from pathlib import Path
 
 from step_desklet.core.chat_files import ATTACHMENT_SCHEMA
 from step_desklet.core.config import get_config_dir, get_conversation_file
+from step_desklet.core.organizer import ORGANIZER_PROVIDER
 
 
 class _ActiveChat:
@@ -120,13 +121,13 @@ class ChatStore:
                 "SELECT * FROM messages WHERE chat=? ORDER BY id", (chat,),
             )}
             attachments = db.execute("""
-                SELECT mf.message, f.id, f.name, f.size, f.warnings
+                SELECT mf.message, f.id, f.name, f.size, f.digest, f.warnings
                 FROM messages m JOIN message_files mf ON mf.message=m.id
                 JOIN attachment_files f ON f.id=mf.file WHERE m.chat=? ORDER BY mf.position
             """, (chat,))
             for row in attachments:
                 rows[row["message"]].setdefault("attachments", []).append({
-                    "id": row["id"], "name": row["name"], "size": row["size"],
+                    "id": row["id"], "name": row["name"], "size": row["size"], "digest": row["digest"],
                     "warnings": json.loads(row["warnings"]),
                 })
             return list(rows.values())
@@ -141,14 +142,16 @@ class ChatStore:
     def history(self, chat, limit):
         with self._db() as db:
             rows = db.execute("""SELECT role, context FROM messages WHERE chat=? AND state='done'
-                               AND context IS NOT NULL ORDER BY id DESC LIMIT ?""", (chat, limit)).fetchall()
+                               AND context IS NOT NULL AND provider IS NOT ?
+                               ORDER BY id DESC LIMIT ?""", (chat, ORGANIZER_PROVIDER, limit)).fetchall()
             return [{"role": r["role"], "content": r["context"][:8000]} for r in reversed(rows)]
 
     def begin(self, text, provider, source, *, chat_id: int | None | _ActiveChat = ACTIVE_CHAT):
         with self._db() as db:
             chat = self._get(db, "active") if chat_id is ACTIVE_CHAT else chat_id
             if chat is None or not db.execute("SELECT 1 FROM chats WHERE id=?", (chat,)).fetchone():
-                chat = self._new(db, " ".join(text.split())[:76])
+                title = "Notes & Reminders" if provider == ORGANIZER_PROVIDER else " ".join(text.split())[:76]
+                chat = self._new(db, title)
             self._set(db, "active", chat)
             message = db.execute("""
                 INSERT INTO messages(chat, role, text, provider, source, state)

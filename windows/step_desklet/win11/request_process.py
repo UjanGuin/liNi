@@ -342,6 +342,17 @@ def run_request_worker() -> int:
         if request.get("vision"):
             _run_vision_turn(request, send)
             return 0
+        if request.get("operation") == "organizer":
+            from step_desklet.win11.reminders import cancel_reminder, run_organizer_command
+
+            if "cancel_reminder" in request:
+                answer = "Reminder cancelled." if cancel_reminder(request["cancel_reminder"]) else "This reminder is no longer pending."
+            else:
+                answer = run_organizer_command(request["prompt"])
+            send("file_matches", request.get("file_matches", []))
+            send("file_context", request.get("file_context", {}))
+            send("response", answer)
+            return 0
         if request.get("operation") == "check_provider_key":
             check_provider_key(request["provider"], request["key"], request.get("base_url", ""), request.get("model", ""))
             send("response", "Verified")
@@ -478,17 +489,19 @@ def run_request_worker() -> int:
                         "of the supplied excerpts. Account for extraction warnings. Use Markdown for the answer. "
                         'Return exactly one JSON object with {"mode":"final","message":"answer"}.'
                     )
+                    history = request.get("history", [])[-4:]
                     reply = client.complete(
                         model=worker.model,
                         messages=[
                             {"role": "system", "content": instructions},
-                            *request.get("history", [])[-4:],
+                            *history,
                             {"role": "user", "content": json.dumps(
                                 {"question": request["prompt"], "sources": source_context}, ensure_ascii=False,
                             )},
                         ],
                         max_tokens=3000,
                         status_callback=lambda value: send("status", value),
+                        **({"history_count": len(history)} if request["provider"] == "groq" else {}),
                     )
                     result = worker._extract_json(reply)
                     if result is not None:

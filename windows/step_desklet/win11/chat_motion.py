@@ -194,4 +194,4 @@ class ChatWorkspace(QWidget):
             tint.setAlphaF(0.38 + 0.62 * strength)
             painter.setBrush(tint)
             radius = 1.7 + 0.85 * strength
-            painter.drawEllipse(origin + QPointF(index * 8, -2 * strength), radius, radius)
+            painter.drawEllipse(origin + QPointF(index * 6, -2 * strength), radius, radius)

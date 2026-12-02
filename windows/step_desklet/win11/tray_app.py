@@ -1,8 +1,10 @@
 """Windows 11 System Tray companion and setup lifecycle manager for liNi."""
 
+import sqlite3
+
 from PyQt6.QtCore import Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QColor, QDesktopServices, QIcon, QLinearGradient, QPainter, QPen, QPixmap
-from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
+from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QMessageBox, QSystemTrayIcon
 
 from step_desklet.core.config import (
     PROVIDER_LABELS,
@@ -80,11 +82,15 @@ class ZyloWin11Controller:
         self.desklet.chat_finished.connect(self.voice.speak)
         self.voice.spoken_reply_changed.connect(self.desklet.set_spoken_reply_active)
         self._chats_window = None
+        self._organizer = None
         self.desklet.request_chats.connect(self.open_chats)
         self.desklet.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
         chats_action = QAction("Open liNi Chats", self.desklet)
         chats_action.triggered.connect(self.open_chats)
         self.desklet.addAction(chats_action)
+        organizer_action = QAction("Notes & RAT", self.desklet)
+        organizer_action.triggered.connect(self.open_organizer)
+        self.desklet.addAction(organizer_action)
         self.desklet.request_setup.connect(self.open_setup)
         self.desklet.provider_changed.connect(self._sync_menu_labels)
         self.desklet.lock_changed.connect(self._sync_menu_labels)
@@ -120,6 +126,9 @@ class ZyloWin11Controller:
         open_chats = QAction("Open liNi Chats", menu)
         open_chats.triggered.connect(self.open_chats)
         menu.addAction(open_chats)
+        organizer = QAction("Notes & RAT", menu)
+        organizer.triggered.connect(self.open_organizer)
+        menu.addAction(organizer)
         stop_speech = QAction("Stop speaking", menu)
         stop_speech.triggered.connect(self.voice.stop_speaking)
         menu.addAction(stop_speech)
@@ -249,6 +258,21 @@ class ZyloWin11Controller:
         self._settings_window.raise_()
         self._settings_window.activateWindow()
 
+    def open_organizer(self) -> None:
+        if self._is_shutting_down:
+            return
+        if self._organizer is None:
+            from step_desklet.win11.organizer_dialog import OrganizerDialog
+
+            try:
+                self._organizer = OrganizerDialog()
+            except (OSError, sqlite3.Error) as error:
+                QMessageBox.warning(self.desklet, "Notes & RAT", str(error))
+                return
+        self._organizer.showNormal()
+        self._organizer.raise_()
+        self._organizer.activateWindow()
+
     def _sync_update_icon(self) -> None:
         release = self.updates.available
         button = self.desklet.update_btn
@@ -320,6 +344,8 @@ class ZyloWin11Controller:
             jobs.cancel()
         self.voice.shutdown()
         self.desklet.shutdown()
+        if self._organizer is not None:
+            self._organizer.shutdown()
         if self._chats_window:
             self._chats_window.close()
         self.desklet.close()

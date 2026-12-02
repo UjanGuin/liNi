@@ -46,6 +46,10 @@ def main() -> int:
         return run_request_worker()
     if sys.argv[1:] == ["--launch-item"]:
         return run_launch_worker()
+    if len(sys.argv) == 3 and sys.argv[1] == "--show-reminder":
+        from step_desklet.win11.reminders import show_reminder
+
+        return show_reminder(sys.argv[2])
 
     parser = argparse.ArgumentParser(description="liNi Desktop Assistant for Windows 11 26H2")
     launch = parser.add_mutually_exclusive_group()

@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
 
 from step_desklet.core.admin_tools import ADMIN_TOOLS
 from step_desklet.core.chats import ACTIVE_CHAT
+from step_desklet.core.organizer import ORGANIZER_PROVIDER, capture_command
 from step_desklet.core.config import (
     DEFAULT_DESKLET_WIDTH,
     DEFAULT_DESKLET_X,
@@ -771,6 +772,7 @@ class ZyloDeskletWindow(QWidget):
         prompt = prompt.strip()
         if not prompt or self._busy or self._shutting_down or (vision and self.chat_store is None):
             return False
+        local_organizer = not (vision or attachments or reused_files or writing_task) and capture_command(prompt) is not None
         refresh_local_date()
         self._provider_status_timer.stop()
         self._autoclear_timer.stop()
@@ -803,7 +805,9 @@ class ZyloDeskletWindow(QWidget):
         if self.chat_store is not None:
             if writing_task is not None:
                 source = f"writing:{writing_task}"
-            stored_provider = f'vision-{vision["model"]}' if vision else provider
+            stored_provider = ORGANIZER_PROVIDER if local_organizer else provider
+            if vision:
+                stored_provider = f'vision-{vision["model"]}'
             chat, message = self.chat_store.begin(prompt, stored_provider, source, chat_id=chat_id)
             self._chat_turn = (chat, message, stored_provider, source)
             history = self.chat_store.history(chat, max_history_messages)
@@ -832,11 +836,12 @@ class ZyloDeskletWindow(QWidget):
             "file_matches": file_matches,
             "file_context": file_context,
             "options": worker_options,
+            **({"operation": "organizer"} if local_organizer else {}),
             **({"vision": vision} if vision else {}),
             **({"attachment_request": {
                 "database": str(self.chat_store.path.resolve()), "chat": chat, "message": message,
                 "paths": attachments, "reused": reused_files,
-            }} if history is not None and writing_task is None else {}),
+            }} if history is not None and writing_task is None and not local_organizer else {}),
             **self.provider_request_options(provider),
             **({"writing_task": writing_task} if writing_task is not None else {}),
             **({"history": history, "preview": source != "desklet"} if history is not None else {}),
@@ -895,16 +900,16 @@ class ZyloDeskletWindow(QWidget):
     def _on_worker_status(self, text: str) -> None:
         status = text.casefold()
         if status.startswith("loading the local vision"):
-            self.chat_activity = "Loading Vision..."
+            self.chat_activity = "Loading Vision"
         elif status.startswith("analyzing images with local vision"):
-            self.chat_activity = "Analyzing images..."
+            self.chat_activity = "Analyzing Images"
         elif status.startswith("reading attachment "):
-            self.chat_activity = "Reading attachment..."
+            self.chat_activity = "Reading attachment"
         elif status.startswith(("searching ", "running skill (find-file):", "running skill (installed-apps):",
                               "checking for an updated ")):
-            self.chat_activity = "Searching…"
+            self.chat_activity = "Searching"
         elif status.startswith(("executing:", "running skill (", "opening ", "open ", "trying another launcher ")):
-            self.chat_activity = "Executing…"
+            self.chat_activity = "Executing"
         else:
             self.chat_activity = "Thinking"
         self.chat_status.emit(text)

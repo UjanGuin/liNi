@@ -168,6 +168,71 @@ class ProviderClientTests(unittest.TestCase):
         self.assertEqual([key for key, _ in sent], ["Bearer primary", "Bearer primary"])
         self.assertLess(sent[1][1]["max_completion_tokens"], sent[0][1]["max_completion_tokens"])
 
+    def test_groq_retries_oversize_tpm_request_immediately(self):
+        client = worker_mod.GroqChatClient("primary", backup_api_key="backup")
+        rejected = self._response(413, {"error": {
+            "message": "Request too large for model on tokens per minute (TPM): Limit 8000, Requested 8777."
+        }})
+        accepted = self._response(200, {"choices": [{"message": {"content": "Recovered."}}]})
+        messages = [{"role": "system", "content": "Instructions"}, {"role": "user", "content": "Current question"}]
+        sent = []
+
+        def post(_url, *, json, headers, **_options):
+            sent.append((headers["Authorization"], deepcopy(json)))
+            return rejected if len(sent) == 1 else accepted
+
+        with (
+            patch.object(client._session, "post", side_effect=post),
+            patch.object(client._cancel_event, "wait") as wait,
+        ):
+            self.assertEqual(client.complete(model=worker_mod.GROQ_MODEL, messages=messages), "Recovered.")
+        wait.assert_not_called()
+        self.assertEqual([key for key, _ in sent], ["Bearer primary", "Bearer primary"])
+        retry = sent[1][1]
+        self.assertEqual(retry["messages"], messages)
+        self.assertLessEqual(8777 - 2048 + retry["max_completion_tokens"], 8000)
+        self.assertEqual(retry["reasoning_effort"], "low")
+        rejected.close.assert_called_once()
+
+    def test_groq_drops_oldest_turn_and_keeps_reduced_budget_after_json_rejection(self):
+        client = worker_mod.GroqChatClient("test")
+        responses = iter((
+            self._response(413, {"error": {"message": "TPM: Limit 8,000, Requested 9,800."}}),
+            self._response(400, {"error": {"code": "json_validate_failed"}}),
+            self._response(200, {"choices": [{"message": {"content": "Recovered."}}]}),
+        ))
+        messages = [
+            {"role": "system", "content": "Instructions"},
+            {"role": "user", "content": "Old question " * 400},
+            {"role": "assistant", "content": "Old answer"},
+            {"role": "user", "content": "Recent question"},
+            {"role": "assistant", "content": "Recent answer"},
+            {"role": "user", "content": "Current question and sources"},
+            {"role": "user", "content": "Current tool feedback"},
+        ]
+        original = deepcopy(messages)
+        sent = []
+
+        def post(_url, *, json, **_options):
+            sent.append(deepcopy(json))
+            return next(responses)
+
+        with patch.object(client._session, "post", side_effect=post):
+            self.assertEqual(client.complete(model=worker_mod.GROQ_MODEL, messages=messages, history_count=4), "Recovered.")
+        self.assertEqual(messages, original)
+        self.assertEqual(sent[1]["messages"], [messages[0], *messages[3:]])
+        self.assertEqual(sent[2]["messages"][:-1], sent[1]["messages"])
+        self.assertEqual(sent[2]["max_completion_tokens"], sent[1]["max_completion_tokens"])
+
+    def test_groq_does_not_resend_oversize_request_without_reducible_context(self):
+        client = worker_mod.GroqChatClient("test")
+        rejected = self._response(413, {"error": {"message": "TPM: Limit 8000, Requested 12000."}})
+        messages = [{"role": "system", "content": "Instructions"}, {"role": "user", "content": "Current question"}]
+        with patch.object(client._session, "post", return_value=rejected) as post:
+            with self.assertRaisesRegex(worker_mod.GroqRequestSizeError, "shorter message or smaller attachment"):
+                client.complete(model=worker_mod.GROQ_MODEL, messages=messages, completion_budget=768)
+            post.assert_called_once()
+
     def test_groq_uses_the_elapsed_time_for_a_network_timeout(self):
         for elapsed, expected in ((3, "primary"), (4, "backup")):
             with self.subTest(elapsed=elapsed):

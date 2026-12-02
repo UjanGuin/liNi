@@ -48,6 +48,7 @@ _PROFILE_FACT_CUE = re.compile(
 _PROFILE_FACT_END = re.compile(r"\n|[;!](?=\s|$)|(?<!\b[^\W\d_])\.(?=\s|$)")
 _PROFILE_NAME = re.compile(r"[^\W\d_]+(?:[ .’'-]+[^\W\d_]+)*\.?")
 CREATE_SKILL_ID = "create-skill"
+REMINDER_SKILL_ID = "reminder"
 GENERATED_SKILL_LIMIT = 4096
 GENERATED_SKILL_ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 GENERATED_FOLDERS = ("desktop", "documents", "downloads", "music", "pictures", "videos")
@@ -530,7 +531,7 @@ def evaluate_skill_status(
     if bundled_digest == current_hash:
         return enabled, True, "Verified built-in starter skill (matches bundled SHA-256)."
 
-    if skill.skill_id == CREATE_SKILL_ID and skill.source == "built-in":
+    if skill.source == "built-in":
         return enabled, True, "Built-in liNi skill."
 
     return (
@@ -632,6 +633,11 @@ def discover_skills(include_disabled: bool = True) -> Dict[str, ZyloSkill]:
             "Ask liNi to create a skill in chat", implementation, "built-in",
             hashlib.sha256(b"liNi:create-skill:v1").hexdigest(),
         )
+        registry[REMINDER_SKILL_ID] = ZyloSkill(
+            REMINDER_SKILL_ID, "Schedule reminders, alarms, and countdown timers with Windows Task Scheduler",
+            "Run skill reminder for examples", implementation, "built-in",
+            hashlib.sha256(b"liNi:reminder:v1").hexdigest(),
+        )
 
     policy = load_skills_policy()
     bundled_hashes = _bundled_skill_hashes()
@@ -660,7 +666,7 @@ def format_skills_prompt_block(skills: Dict[str, ZyloSkill]) -> str:
         "Only skills marked [TRUSTED] may run automatically; [UNTRUSTED] skills require user trust approval first:",
     ]
     for skill in enabled_skills:
-        if skill.skill_id == CREATE_SKILL_ID and skill.source == "built-in":
+        if skill.source == "built-in":
             continue
         if skill.memory_fields or (skill.authored_script and not skill.trusted):
             continue
