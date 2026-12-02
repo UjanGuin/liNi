@@ -8,6 +8,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from step_desklet.core.chat_files import ATTACHMENT_SCHEMA
 from step_desklet.core.config import get_config_dir, get_conversation_file
 
 
@@ -49,6 +50,7 @@ class ChatStore:
                 CREATE INDEX IF NOT EXISTS messages_chat ON messages(chat, id);
                 CREATE TABLE IF NOT EXISTS prefs (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
+            db.executescript(ATTACHMENT_SCHEMA)
             db.execute("UPDATE messages SET state='cancelled' WHERE state='pending'")
             if self._get(db, "migrated") is None:
                 self._import(db, legacy or get_conversation_file())
@@ -114,7 +116,20 @@ class ChatStore:
 
     def messages(self, chat):
         with self._db() as db:
-            return [dict(row) for row in db.execute("SELECT * FROM messages WHERE chat=? ORDER BY id", (chat,))]
+            rows = {row["id"]: dict(row) for row in db.execute(
+                "SELECT * FROM messages WHERE chat=? ORDER BY id", (chat,),
+            )}
+            attachments = db.execute("""
+                SELECT mf.message, f.id, f.name, f.size, f.warnings
+                FROM messages m JOIN message_files mf ON mf.message=m.id
+                JOIN attachment_files f ON f.id=mf.file WHERE m.chat=? ORDER BY mf.position
+            """, (chat,))
+            for row in attachments:
+                rows[row["message"]].setdefault("attachments", []).append({
+                    "id": row["id"], "name": row["name"], "size": row["size"],
+                    "warnings": json.loads(row["warnings"]),
+                })
+            return list(rows.values())
 
     def title(self, chat):
         if chat is None:
@@ -124,8 +139,10 @@ class ChatStore:
             return row["title"] if row else None
 
     def history(self, chat, limit):
-        rows = [r for r in self.messages(chat) if r["context"] is not None and r["state"] == "done"]
-        return [{"role": r["role"], "content": r["context"][:8000]} for r in rows[-limit:]]
+        with self._db() as db:
+            rows = db.execute("""SELECT role, context FROM messages WHERE chat=? AND state='done'
+                               AND context IS NOT NULL ORDER BY id DESC LIMIT ?""", (chat, limit)).fetchall()
+            return [{"role": r["role"], "content": r["context"][:8000]} for r in reversed(rows)]
 
     def begin(self, text, provider, source, *, chat_id: int | None | _ActiveChat = ACTIVE_CHAT):
         with self._db() as db:
@@ -176,5 +193,15 @@ class ChatStore:
                 SELECT ?, role, text, context, provider, source, state FROM messages
                 WHERE chat=? AND id<? ORDER BY id
             """, (new, chat, before))
+            db.execute("""
+                WITH old_rows AS (
+                    SELECT id, row_number() OVER (ORDER BY id) AS ordinal FROM messages WHERE chat=? AND id<?
+                ), new_rows AS (
+                    SELECT id, row_number() OVER (ORDER BY id) AS ordinal FROM messages WHERE chat=?
+                )
+                INSERT INTO message_files(message, file, position)
+                SELECT new_rows.id, mf.file, mf.position FROM old_rows
+                JOIN new_rows USING(ordinal) JOIN message_files mf ON mf.message=old_rows.id
+            """, (chat, before, new))
             self._set(db, "active", new)
             return new

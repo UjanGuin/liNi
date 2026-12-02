@@ -260,6 +260,7 @@ class ZyloDeskletWindow(QWidget):
         self._terminal_log = deque(maxlen=100)
         self.chat_store = None
         self._chat_turn = None
+        self.chat_activity = "Thinking"
         self._file_match_chat = None
         self._context_answer = None
         self._admin_prompt: Optional[QMessageBox] = None
@@ -766,9 +767,9 @@ class ZyloDeskletWindow(QWidget):
         self.submit_text(prompt, "desklet")
 
     def submit_text(self, prompt: str, source: str = "chat", provider: str | None = None,
-                    *, chat_id=ACTIVE_CHAT, writing_task=None) -> bool:
+                    *, chat_id=ACTIVE_CHAT, writing_task=None, attachments=(), reused_files=(), vision=None) -> bool:
         prompt = prompt.strip()
-        if not prompt or self._busy or self._shutting_down:
+        if not prompt or self._busy or self._shutting_down or (vision and self.chat_store is None):
             return False
         refresh_local_date()
         self._provider_status_timer.stop()
@@ -784,6 +785,7 @@ class ZyloDeskletWindow(QWidget):
                 }
             })
 
+        self.chat_activity = "Thinking"
         self._set_busy(True)
         self.prompt_input.clear()
         self.prompt_input.setEnabled(False)
@@ -801,8 +803,9 @@ class ZyloDeskletWindow(QWidget):
         if self.chat_store is not None:
             if writing_task is not None:
                 source = f"writing:{writing_task}"
-            chat, message = self.chat_store.begin(prompt, provider, source, chat_id=chat_id)
-            self._chat_turn = (chat, message, provider, source)
+            stored_provider = f'vision-{vision["model"]}' if vision else provider
+            chat, message = self.chat_store.begin(prompt, stored_provider, source, chat_id=chat_id)
+            self._chat_turn = (chat, message, stored_provider, source)
             history = self.chat_store.history(chat, max_history_messages)
             if chat != self._file_match_chat:
                 self._file_matches = ()
@@ -829,6 +832,11 @@ class ZyloDeskletWindow(QWidget):
             "file_matches": file_matches,
             "file_context": file_context,
             "options": worker_options,
+            **({"vision": vision} if vision else {}),
+            **({"attachment_request": {
+                "database": str(self.chat_store.path.resolve()), "chat": chat, "message": message,
+                "paths": attachments, "reused": reused_files,
+            }} if history is not None and writing_task is None else {}),
             **self.provider_request_options(provider),
             **({"writing_task": writing_task} if writing_task is not None else {}),
             **({"history": history, "preview": source != "desklet"} if history is not None else {}),
@@ -885,6 +893,20 @@ class ZyloDeskletWindow(QWidget):
             self._finish_worker_error(value)
 
     def _on_worker_status(self, text: str) -> None:
+        status = text.casefold()
+        if status.startswith("loading the local vision"):
+            self.chat_activity = "Loading Vision..."
+        elif status.startswith("analyzing images with local vision"):
+            self.chat_activity = "Analyzing images..."
+        elif status.startswith("reading attachment "):
+            self.chat_activity = "Reading attachment..."
+        elif status.startswith(("searching ", "running skill (find-file):", "running skill (installed-apps):",
+                              "checking for an updated ")):
+            self.chat_activity = "Searching…"
+        elif status.startswith(("executing:", "running skill (", "opening ", "open ", "trying another launcher ")):
+            self.chat_activity = "Executing…"
+        else:
+            self.chat_activity = "Thinking"
         self.chat_status.emit(text)
         if self._shutting_down:
             return

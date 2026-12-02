@@ -12,6 +12,7 @@ _ICONS = {
     "sidebar": '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/>',
     "compose": '<path d="M12 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-6M10 14l1-4 7-7 3 3-7 7z"/>',
     "new": '<path d="M12 5v14M5 12h14"/>',
+    "attach": '<path d="M21 11.5 12.3 20a5 5 0 0 1-7.1-7.1l9.2-9a3.3 3.3 0 0 1 4.7 4.7l-8.8 8.6a1.6 1.6 0 0 1-2.2-2.2l8.1-8"/>',
     "terminal": '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/>',
     "more": '<path d="M5 12h.01m6.99 0h.01m6.99 0h.01" stroke-width="3"/>',
     "edit": '<path d="M13.8 5.2l5 5M4 20l4.8-1 11-11a1.8 1.8 0 0 0 0-2.6l-1.2-1.2a1.8 1.8 0 0 0-2.6 0L5 15.2z"/>',

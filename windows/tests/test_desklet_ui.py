@@ -33,6 +33,27 @@ class DeskletUiTests(unittest.TestCase):
         actual = self.desklet.card.height() - self.desklet.input_shell.geometry().bottom() - 1
         self.assertEqual(actual, expected)
 
+    def test_setup_offers_both_vision_models_and_unload_controls(self):
+        from PyQt6.QtWidgets import QLabel, QPushButton
+        from setup_app import SetupDialog
+
+        dialog = SetupDialog(voice=self.controller.voice, updates=self.controller.updates)
+        self.addCleanup(dialog.close)
+        dialog._select_section("Vision")
+        self.assertEqual(dialog.vision_model.currentData(), "qwen")
+        dialog.vision_model.setCurrentIndex(dialog.vision_model.findData("glm"))
+        self.assertEqual(dialog.values()["visionModel"], "glm")
+        page = dialog._settings_pages.currentWidget()
+        self.assertTrue(any("more RAM" in label.text() and not label.isHidden() for label in page.findChildren(QLabel)))
+        self.assertTrue(any("7.55 GB" in label.text() for label in page.findChildren(QLabel)))
+        self.assertTrue(any(button.text() == "Unload vision model" for button in page.findChildren(QPushButton)))
+        dialog._select_section("Voice")
+        voice = dialog._settings_pages.currentWidget()
+        unload_voice = next(button for button in voice.findChildren(QPushButton) if button.text() == "Unload voice model")
+        unload_voice.click()
+        self.assertTrue(self.controller.voice._manual_unload)
+        self.assertFalse(self.controller.voice._model_ready)
+
     def test_update_icon_and_setup_share_the_startup_check(self):
         from step_desklet.win11.updates import Release
 
@@ -157,7 +178,7 @@ class DeskletUiTests(unittest.TestCase):
         self.assertFalse(dialog.windowIcon().isNull())
         self.assertEqual(dialog.windowTitle(), "liNi Settings")
         navigation = {button.text(): button for button in dialog.findChildren(QPushButton, "StudioNav")}
-        self.assertEqual(list(navigation), ["General", "Providers", "Appearance", "System", "Voice", "Updates"])
+        self.assertEqual(list(navigation), ["General", "Providers", "Appearance", "System", "Voice", "Vision", "Updates"])
         navigation["Appearance"].click()
         self.assertTrue(dialog.color_wheel.isVisible())
         dialog.gradient_preset_combo.setCurrentIndex(dialog.gradient_preset_combo.findData("Editor's Choice"))

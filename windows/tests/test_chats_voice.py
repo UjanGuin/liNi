@@ -85,9 +85,9 @@ class VoiceAndChatsTests(unittest.TestCase):
                 setup = SetupDialog(voice=voice)
                 self.assertEqual(setup.values()["voice"]["shortcut"], "Meta+Space")
                 setup.custom_instructions.setPlainText("Keep replies concise.")
-                setup.weather_location.setText("23.7, 87.7")
+                setup.weather_location.setText("1.234, 2.345")
                 self.assertEqual(setup.values()["customInstructions"], "Keep replies concise.")
-                self.assertEqual(setup.values()["weatherLocation"], "23.7, 87.7")
+                self.assertEqual(setup.values()["weatherLocation"], "1.234, 2.345")
                 setup.chat_bubble_color = "#406b60"
                 self.assertEqual(setup.values()["chatBubbleColor"], "#406b60")
                 self.assertTrue(setup.values()["voice"]["spokenReplies"])
@@ -316,6 +316,77 @@ class VoiceAndChatsTests(unittest.TestCase):
             self.assertTrue(desklet.submit_text("Typed question", "desklet"))
             desklet._request.outcome.emit("response", "Typed answer.")
             self.assertTrue(desklet._autoclear_timer.isActive())
+
+    def test_chat_composer_sends_dropped_file_with_attachment_only_message(self):
+        from PyQt6.QtCore import QMimeData, QUrl
+
+        from step_desklet.core.chat_files import import_attachments
+        from step_desklet.win11.chat_window import ChatsWindow
+        from step_desklet.win11.desklet import ZyloDeskletWindow
+
+        profile = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"APPDATA": profile, "LOCALAPPDATA": profile}))
+        desklet = ZyloDeskletWindow()
+        self.addCleanup(desklet.close)
+        desklet.chat_store = ChatStore()
+        window = ChatsWindow(desklet)
+        self.addCleanup(window.close)
+        window.workspace.motion_enabled = False
+        window.show()
+        file = Path(profile) / "science notes.txt"
+        file.write_text("Photoelectric effect", encoding="utf-8")
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(file))])
+        self.assertTrue(window.composer.canInsertFromMimeData(mime))
+        window.composer.insertFromMimeData(mime)
+        self.assertTrue(window.send.isEnabled())
+        self.assertEqual(window.attachment_rows.count(), 1)
+        with patch("step_desklet.win11.request_process.DeskletRequest.start_request", autospec=True) as start:
+            window.send.click()
+            payload = start.call_args.args[1]
+            self.assertEqual(payload["prompt"], "Summarize the attached files.")
+            files = payload["attachment_request"]
+            self.assertEqual(files["paths"], (str(file.resolve()),))
+            self.assertEqual(window.attachment_rows.count(), 0)
+            import_attachments(files["database"], files["chat"], files["message"], files["paths"], [], lambda _: None)
+            desklet._request.outcome.emit("response", "Extracted the notes.")
+            self.assertIn("science notes.txt", window.viewer.toPlainText())
+
+    def test_image_upload_requires_vision_and_closing_chat_unloads_it(self):
+        from step_desklet.win11.chat_window import ChatsWindow
+        from step_desklet.win11.desklet import ZyloDeskletWindow
+
+        profile = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"APPDATA": profile, "LOCALAPPDATA": profile}))
+        desklet = ZyloDeskletWindow()
+        self.addCleanup(desklet.close)
+        desklet.chat_store = ChatStore()
+        window = ChatsWindow(desklet)
+        self.addCleanup(window.close)
+        window.workspace.motion_enabled = False
+        window.show()
+        picture = Path(profile) / "photo.png"
+        picture.write_bytes(b"png example")
+        with patch("step_desklet.win11.chat_window.vision_ready", return_value=False):
+            window._add_attachment_paths([str(picture)])
+        self.assertFalse(window._draft_files)
+        self.assertIn("Download", window.attachment_status.text())
+        with patch("step_desklet.win11.chat_window.vision_ready", return_value=True):
+            window._add_attachment_paths([str(picture)])
+        local = {"model": "qwen", "port": 12345, "key": "example"}
+        with (
+            patch.object(window._vision, "start", return_value=local),
+            patch("step_desklet.win11.request_process.DeskletRequest.start_request", autospec=True) as start,
+        ):
+            window.send.click()
+            payload = start.call_args.args[1]
+            self.assertEqual(payload["vision"], local)
+            self.assertEqual(payload["prompt"], "Describe the attached images.")
+            self.assertEqual(desklet._chat_turn[2], "vision-qwen")
+        with patch.object(window._vision, "unload", wraps=window._vision.unload) as unload:
+            window.close()
+            unload.assert_called_once()
+        self.assertIsNone(desklet._chat_turn)
 
     def test_command_log_shows_live_output_for_the_selected_chat(self):
         from PyQt6.QtWidgets import QToolButton
@@ -597,6 +668,20 @@ class VoiceAndChatsTests(unittest.TestCase):
             self.assertTrue(window.workspace.busy)
             self.assertGreater(window.workspace.time, 0)
             self.assertTrue(window.progress.isHidden())
+
+            for status, expected in (
+                ("Searching web: sample query", "Searching…"),
+                ("Running skill (find-file): Searching local folders.", "Searching…"),
+                ("Running skill (installed-apps): Checking installed Windows apps.", "Searching…"),
+                ("Executing: list files", "Executing…"),
+                ("Running skill (media-controls): Set volume", "Executing…"),
+                ("Opening sample.txt.", "Executing…"),
+                ("Thinking...", "Thinking"),
+            ):
+                with self.subTest(status=status):
+                    desklet._request.status.emit(status)
+                    self.assertEqual(viewer._thinking_block.text(), expected)
+                    self.assertIn(f">{expected}</p>", window._render_markup(store.messages(chat), pending=True, math=True))
 
             desklet.chat_preview.emit("partial", "Here is the **streaming** reply.")
             QTest.qWait(100)

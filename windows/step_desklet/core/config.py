@@ -289,6 +289,7 @@ def validate_settings_config(raw: Any) -> Dict[str, Any]:
         "lmstudioEnabled": parse_bool(data.get("lmstudioEnabled"), True),
         "freeLlmApiEnabled": parse_bool(data.get("freeLlmApiEnabled"), False),
         "freeLlmApiModel": normalize_freellmapi_route(data.get("freeLlmApiModel")),
+        "visionModel": "glm" if data.get("visionModel") == "glm" else "qwen",
         "customInstructions": str(data.get("customInstructions") or "").strip()[:8000],
         "chatBubbleColor": _valid_hex(data.get("chatBubbleColor"), DEFAULT_CHAT_BUBBLE_COLOR),
         "weatherLocation": str(data.get("weatherLocation") or "").strip()[:64],

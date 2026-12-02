@@ -219,6 +219,8 @@ class VoiceController(QObject):
         self._model_ready = False
         self._stt_error = ""
         self._warm_stt = False
+        self._stt_epoch = 0
+        self._manual_unload = False
         self._closed = False
         self._asr = None
         self._session = None
@@ -328,10 +330,20 @@ class VoiceController(QObject):
                 self._refresh_recognizer = True
 
     def _warm_models(self):
-        if (models_root() / "stt" / STT).is_file() and not (self._model_ready or self._warm_stt):
+        if (models_root() / "stt" / STT).is_file() and not (self._model_ready or self._warm_stt or self._manual_unload):
             self._warm_stt = True
             self._stt_error = ""
-            self._jobs.put((self._load_stt, "stt_ready", 0))
+            self._jobs.put((self._load_stt, "stt_ready", self._stt_epoch))
+
+    def unload_models(self):
+        self._manual_unload = True
+        self._refresh_recognizer = False
+        self._stt_epoch += 1
+        self._model_ready = self._warm_stt = False
+        self._stt_error = ""
+        self.cancel()
+        self._jobs.put((self._unload_stt, "", 0))
+        self.status.emit("Voice released. Whisper will reload the next time you use push-to-talk.")
 
     def _run_jobs(self, jobs):
         while True:
@@ -407,7 +419,11 @@ class VoiceController(QObject):
     def begin(self, global_key=False, *, submit=None):
         if self._state != "idle" or self._test or not self.settings.get("enabled"):
             return
-        if not self._model_ready:
+        reloading = self._manual_unload and (models_root() / "stt" / STT).is_file() and not self.busy()
+        if reloading:
+            self._manual_unload = False
+            self._warm_models()
+        if not self._model_ready and not (reloading and self._warm_stt):
             message = "Speech model is loading." if self._warm_stt else (
                 self._stt_error or "Download voice models in Setup → Voice."
             )
@@ -554,6 +570,8 @@ class VoiceController(QObject):
             if self.settings.get("globalShortcut"):
                 self.begin(global_key=True)
         elif label in ("stt_ready", "error:stt_ready"):
+            if ident != self._stt_epoch:
+                return
             self._warm_stt = False
             self._model_ready = label == "stt_ready" and self.settings.get("enabled", False)
             if self._model_ready:

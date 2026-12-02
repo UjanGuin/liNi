@@ -10,6 +10,10 @@ PyQt6-sip==13.13.1
 python-dotenv==1.2.4
 requests==2.34.2
 certifi==2026.11.20
+pdfplumber==0.11.11
+pdfminer.six==20260107
+pypdfium2==5.15.2
+Pillow==13.0.0
 charset-normalizer==3.5.2
 idna==3.20
 urllib3==2.8.0

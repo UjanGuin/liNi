@@ -18,8 +18,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("liNi Desktop Assistant Setup")]
 [assembly: AssemblyProduct("liNi Desktop Assistant")]
-[assembly: AssemblyVersion("5.7.0.0")]
-[assembly: AssemblyFileVersion("5.7.0.0")]
+[assembly: AssemblyVersion("6.0.0.0")]
+[assembly: AssemblyFileVersion("6.0.0.0")]
 
 internal sealed class ZyloSetup : Form
 {
@@ -53,7 +53,7 @@ internal sealed class ZyloSetup : Form
 
     private ZyloSetup()
     {
-        Text = "liNi 5.7 Setup";
+        Text = "liNi 6.0 Setup";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(520, 390);
@@ -65,7 +65,7 @@ internal sealed class ZyloSetup : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.Controls.Add(new Label { Text = "Install liNi 5.7 · Voice and Chats", AutoSize = true, Font = new Font("Segoe UI", 17, FontStyle.Bold) }, 0, 0);
+        layout.Controls.Add(new Label { Text = "Install liNi 6.0 · Voice and Chats", AutoSize = true, Font = new Font("Segoe UI", 17, FontStyle.Bold) }, 0, 0);
         layout.Controls.Add(new Label {
             Text = "Adds liNi Chats to Windows Search and Voice to Settings.",
             AutoSize = true, MaximumSize = new Size(510, 0), Margin = new Padding(3, 8, 3, 12)
@@ -114,7 +114,7 @@ internal sealed class ZyloSetup : Form
         {
             CreateShortcut(appPath, Environment.GetFolderPath(Environment.SpecialFolder.Programs));
             CreateShortcut(appPath, Environment.GetFolderPath(Environment.SpecialFolder.Programs), true);
-            status.Text = "liNi 5.7 installed. Search Windows for liNi Chats.";
+            status.Text = "liNi 6.0 installed. Search Windows for liNi Chats.";
         }
         catch (Exception ex)
         {
@@ -191,7 +191,7 @@ internal sealed class ZyloSetup : Form
         }
     }
 
-    private static readonly string ImportCheck = "-E -s -c " + Quote("import zylo_win11, setup_app");
+    private static readonly string ImportCheck = "-E -s -c " + Quote("import zylo_win11, setup_app, pdfplumber");
 
     private static void PrepareProfile(string runtime, string appPath, Action<string> log)
     {
@@ -241,6 +241,8 @@ internal sealed class ZyloSetup : Form
             "transcribe-cpp==0.4.2 transcribe-cpp-native==0.4.2");
         InstallOptionalPackage(runtime, appPath, log, "advanced chat formatting",
             "PyQt6-WebEngine==6.140.1 Pygments==2.20.0");
+        InstallOptionalPackage(runtime, appPath, log, "GPU-accelerated OCR",
+            "rapidocr==3.10.0 onnxruntime-directml==1.24.4");
     }
 
     private static void InstallOptionalPackage(string runtime, string appPath, Action<string> log,

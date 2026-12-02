@@ -723,6 +723,7 @@ class SetupDialog(QDialog):
             ))
             windows_sections = (
                 ("Voice", "Hold a shortcut to speak. Release it to send.", self._voice_cards(current, voice)),
+                ("Vision", "Analyze image attachments locally in Chats.", self._vision_cards(current)),
                 ("Updates", "Check GitHub for new Windows releases.", self._update_cards(updates)),
             )
         self._build_studio(
@@ -867,6 +868,10 @@ class SetupDialog(QDialog):
         download = QPushButton("Download Whisper")
         cancel = QPushButton("Cancel download")
         remove = QPushButton("Remove Whisper")
+        unload = QPushButton("Unload voice model")
+        unload.setEnabled(voice is not None)
+        if voice is not None:
+            unload.clicked.connect(voice.unload_models)
         download.setEnabled(not downloads.running)
         cancel.setEnabled(downloads.running)
         model_status = self._muted("Downloading…" if downloads.running else "")
@@ -912,12 +917,89 @@ class SetupDialog(QDialog):
         for button in (download, cancel, remove):
             actions.addWidget(button)
         model_form.addRow(actions)
+        model_form.addRow(unload)
         model_form.addRow(model_status)
         return [
             self._studio_card("Push to talk", input_form),
             self._studio_card("Spoken replies", output_form),
             self._studio_card("Speech recognition", model_form, "Whisper transcribes voice input on this PC."),
         ]
+
+    def _vision_cards(self, current):
+        from step_desklet.win11.vision import VisionServer
+        from step_desklet.win11.vision_models import MODELS, VisionDownloads, vision_ready
+
+        downloads = VisionDownloads.for_app()
+        server = VisionServer.for_app()
+        self.vision_model = combo = SettingsComboBox()
+        for key, (name, _) in MODELS.items():
+            combo.addItem(name, key)
+        combo.setCurrentIndex(combo.findData(current.get("visionModel", "qwen")))
+        status = self._muted("")
+        status.setTextFormat(Qt.TextFormat.PlainText)
+        warning = self._muted("GLM needs more RAM and GPU memory. CPU replies can be much slower. Choose Qwen if memory is limited.")
+        warning.setStyleSheet("color: #ffcf85;")
+        progress_bar = QProgressBar()
+        download = QPushButton("Download model")
+        pause = QPushButton("Pause download")
+        unload = QPushButton("Unload vision model")
+
+        def sync():
+            key = combo.currentData()
+            ready = vision_ready(key)
+            warning.setVisible(key == "glm")
+            combo.setEnabled(not downloads.running)
+            download.setEnabled(not downloads.running)
+            download.setText("Verify download" if ready else "Download model")
+            pause.setEnabled(downloads.running)
+            if downloads.running:
+                status.setText("Downloading Vision files.")
+            elif downloads.model == key and downloads.status:
+                status.setText(downloads.status)
+            else:
+                size = sum(asset.size for asset in MODELS[key][1]) / 1_000_000_000
+                status.setText("Ready for image attachments." if ready else f"Download size: {size:.2f} GB, plus the runtime.")
+            if not downloads.running:
+                progress_bar.setValue(100 if ready else 0)
+                progress_bar.setFormat("Verified" if ready else "Not downloaded")
+
+        def start():
+            downloads.start(combo.currentData())
+            sync()
+
+        def progress(name, percent):
+            status.setText(f"Verifying {name}…" if percent == 100 else f"Downloading {name}…")
+            progress_bar.setFormat("%p%")
+            progress_bar.setValue(percent)
+
+        def finished(_message):
+            sync()
+
+        def unload_now():
+            server.unload()
+            status.setText("Vision released from memory. It will load on the next image request.")
+
+        combo.currentIndexChanged.connect(sync)
+        download.clicked.connect(start)
+        pause.clicked.connect(downloads.cancelled.set)
+        unload.clicked.connect(unload_now)
+        downloads.progress.connect(progress)
+        downloads.finished.connect(finished)
+        self.destroyed.connect(lambda: self._disconnect_voice_downloads(downloads, progress, finished))
+        form = self._studio_form()
+        form.addRow("Model", combo)
+        form.addRow(warning)
+        form.addRow(status)
+        form.addRow(progress_bar)
+        actions = QHBoxLayout()
+        for button in (download, pause, unload):
+            actions.addWidget(button)
+        form.addRow(actions)
+        sync()
+        return [self._studio_card(
+            "Local image analysis", form,
+            "Download the selected model and save your changes. liNi loads Vision on the first image request and releases it when Chats closes.",
+        )]
 
     @staticmethod
     def _disconnect_voice_downloads(downloads, *slots):
@@ -1474,6 +1556,7 @@ class SetupDialog(QDialog):
             data["lmstudioEnabled"] = self.lmstudio_enabled.isChecked()
             data["freeLlmApiEnabled"] = self.freellmapi_enabled.isChecked()
             data["freeLlmApiModel"] = self.freellmapi_model.currentData()
+            data["visionModel"] = self.vision_model.currentData()
             data["allowAdminToolRequests"] = self.admin_tools_checkbox.isChecked()
             data["filterAppsWithGroq"] = self.filter_apps_with_groq.isChecked()
             data["fileSearchLevels"] = {
