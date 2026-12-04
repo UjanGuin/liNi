@@ -458,7 +458,11 @@ class VoiceAndChatsTests(unittest.TestCase):
         row = timer.rows[0]
         self.assertEqual(row.trash.iconSize().width(), 26)
         self.assertEqual(row.trash.size().width(), 44)
-        self.assertGreaterEqual(timer.reminders.item(0).sizeHint().height(), row.trash.height())
+        self.app.processEvents()
+        row.layout().activate()
+        self.assertTrue(row.rect().adjusted(6, 5, -6, -5).contains(row.trash.geometry()))
+        item_bounds = timer.reminders.visualItemRect(timer.reminders.item(0))
+        self.assertTrue(item_bounds.contains(row.geometry()))
         self.assertEqual(row.delete_visibility.opacity(), 0)
         self.app.sendEvent(row.trash, QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
         self.assertEqual(row.delete_visibility.opacity(), 1)

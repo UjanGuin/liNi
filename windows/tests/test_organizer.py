@@ -4,6 +4,7 @@ import io
 import json
 import time
 import unittest
+import wave
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -80,6 +81,33 @@ class OrganizerTests(unittest.TestCase):
             cancelled = store.schedule("Alarm", "Practice", due, registrations.append)
             self.assertTrue(store.cancel(cancelled.id))
             self.assertIsNone(store.claim_due(cancelled.id, now=due + 1))
+
+    def test_alerts_play_app_tones_and_stop_when_dismissed(self):
+        from step_desklet.win11.reminders import _alert_sound
+
+        for kind in ("Alarm", "Reminder", "Timer"):
+            with self.subTest(kind=kind):
+                calls = []
+
+                def play(name, flags):
+                    calls.append((name, flags))
+                    if name is not None:
+                        with wave.open(name, "rb") as wav:
+                            self.assertEqual(wav.getsampwidth(), 2)
+                            self.assertGreater(wav.getnframes(), 4000)
+                            self.assertNotEqual(set(wav.readframes(512)), {0})
+
+                windows_sound = SimpleNamespace(
+                    SND_ASYNC=1, SND_NODEFAULT=2, SND_LOOP=8, SND_FILENAME=16, SND_ALIAS=32, PlaySound=play,
+                )
+                with patch.dict("sys.modules", {"winsound": windows_sound}), _alert_sound(kind):
+                    [(name, flags)] = calls
+                    self.assertTrue(Path(name).is_file())
+                    self.assertTrue(flags & windows_sound.SND_FILENAME)
+                    self.assertTrue(flags & windows_sound.SND_ASYNC)
+                    self.assertEqual(bool(flags & windows_sound.SND_LOOP), kind == "Alarm")
+                self.assertEqual(calls[-1], (None, 0))
+                self.assertFalse(Path(name).exists())
 
     def test_task_definition_stores_only_the_id_and_runs_for_the_current_user(self):
         from step_desklet.win11.reminders import _task_xml, register_reminder

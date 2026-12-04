@@ -6,8 +6,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import wave
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
+from math import sin, tau
 from pathlib import Path
+from struct import pack
 from xml.etree import ElementTree as ET
 
 from step_desklet.core.organizer import (
@@ -138,13 +142,58 @@ def run_organizer_command(prompt: str, *, alarm_context: bool = False) -> str:
     return f"{kind} set for {format_due(item.due)}. Open RAT → {kind}s to see it."
 
 
+def _write_alert_tone(path: Path, kind: str) -> None:
+    notes = {
+        "Alarm": (880, 0, 880, 0, 1047, 0, 0, 0),
+        "Reminder": (659, 0, 880),
+        "Timer": (784, 0, 988, 0, 1175),
+    }[kind]
+    rate = 22_050
+    length = round(rate * 0.18)
+    fade = round(rate * 0.012)
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        for hz in notes:
+            if hz == 0:
+                wav.writeframesraw(bytes(length * 2))
+                continue
+            samples = (
+                round(15_000 * min(1, i / fade, (length - 1 - i) / fade) * sin(tau * hz * i / rate))
+                for i in range(length)
+            )
+            wav.writeframesraw(pack(f"<{length}h", *samples))
+
+
+@contextmanager
+def _alert_sound(kind: str):
+    import winsound
+
+    def stop():
+        with suppress(RuntimeError):
+            winsound.PlaySound(None, 0)
+
+    flags = winsound.SND_ASYNC | winsound.SND_NODEFAULT
+    if kind == "Alarm":
+        flags |= winsound.SND_LOOP
+    with ExitStack() as cleanup:
+        try:
+            directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="lini-alert-", ignore_cleanup_errors=True))
+            tone = Path(directory) / "alert.wav"
+            _write_alert_tone(tone, kind)
+            winsound.PlaySound(str(tone), winsound.SND_FILENAME | flags)
+        except (OSError, RuntimeError):
+            with suppress(RuntimeError):
+                winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS | flags)
+        cleanup.callback(stop)
+        yield
+
+
 def show_reminder(reminder_id: str) -> int:
     """Task Scheduler entry point, independent of the main app's tray process."""
     if not _ID.fullmatch(reminder_id):
         return 1
-    from PyQt6.QtCore import Qt, QTimer
+    from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication, QLabel
-    import winsound
 
     from step_desklet.win11.branding import set_zylo_app_user_model_id, zylo_app_icon
     from step_desklet.win11.organizer_pickers import CompactDialog, primary_button
@@ -174,16 +223,6 @@ def show_reminder(reminder_id: str) -> int:
     dismiss.clicked.connect(dialog.accept)
     dialog.content.addWidget(dismiss, alignment=Qt.AlignmentFlag.AlignRight)
 
-    def ring():
-        try:
-            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
-        except RuntimeError:
-            pass
-
-    ring()
-    repeat = QTimer(dialog, interval=6_000)
-    repeat.timeout.connect(ring)
-    if item.kind == "Alarm":
-        repeat.start()
-    dialog.exec()
+    with _alert_sound(item.kind):
+        dialog.exec()
     return 0

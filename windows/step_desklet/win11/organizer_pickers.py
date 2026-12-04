@@ -58,6 +58,9 @@ ORGANIZER_STYLE = """
     }
     QWidget#OrganizerContent QListWidget::item { padding: 6px 7px; border-radius: 7px; }
     QWidget#OrganizerContent QListWidget::item:selected { background: #423253; color: #f2e8ff; }
+    QWidget#OrganizerContent QListWidget#RatAlerts::item {
+        background: transparent; border: none; margin: 0; padding: 0;
+    }
     QFrame#PopupPanel { background: #271f34; border: 1px solid #655177; border-radius: 15px; }
     QLabel#PopupTitle { font-size: 16px; font-weight: 650; }
     QDialog#OrganizerPopup QLabel#AlertTitle { font-size: 18px; font-weight: 650; }

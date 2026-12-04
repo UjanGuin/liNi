@@ -261,7 +261,7 @@ class AlertRow(QFrame):
         self.setObjectName("RatItem")
         self.alert = alert
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 4, 6, 4)
+        layout.setContentsMargins(12, 7, 8, 7)
         title = _label(alert.label, bold=True)
         title.setToolTip(alert.label)
         title.setMinimumWidth(0)
@@ -277,7 +277,7 @@ class AlertRow(QFrame):
         self.trash.clicked.connect(lambda: delete(alert.id))
         self.delete_visibility = QGraphicsOpacityEffect(self.trash, opacity=0.0)
         self.trash.setGraphicsEffect(self.delete_visibility)
-        layout.addWidget(self.trash)
+        layout.addWidget(self.trash, alignment=Qt.AlignmentFlag.AlignVCenter)
         self.refresh(time.time())
 
     def refresh(self, now):
@@ -360,6 +360,7 @@ class AlertPage(QWidget):
         self.reminder_status.hide()
         layout.addWidget(self.reminder_status)
         self.reminders = QListWidget()
+        self.reminders.setObjectName("RatAlerts")
         self.reminders.setAccessibleName(f"Active {kind.lower()}s")
         self.reminders.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.reminders.setSpacing(2)
@@ -445,7 +446,7 @@ class AlertPage(QWidget):
                 item = QListWidgetItem(self.reminders)
                 item.setData(_ITEM_ID, alert.id)
                 item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{alert.label}, {format_due(alert.due)}")
-                item.setSizeHint(row.sizeHint())
+                item.setSizeHint(QSize(0, row.sizeHint().height()))
                 self.reminders.setItemWidget(item, row)
                 self.rows.append(row)
             self._sync_buttons()
