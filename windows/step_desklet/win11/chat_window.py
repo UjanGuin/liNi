@@ -452,7 +452,7 @@ class ChatTranscript(QTextBrowser):
                     space = QFontMetricsF(font).horizontalAdvance(" ")
                     painter.setPen(Qt.PenStyle.NoPen)
                     self.workspace.paint_thinking(painter, QPointF(
-                        bounds.left() + x - offset_x + space + 3,
+                        bounds.left() + x - offset_x + space + 8,
                         bounds.top() + line.y() + line.ascent() - offset_y - 1,
                     ))
             if self._reply_block and self.reply_started is not None:

@@ -24,11 +24,16 @@ class OrganizerTests(unittest.TestCase):
         now = datetime(2026, 12, 2, 18).timestamp()
         self.assertEqual(capture_command("Note: বাংলা\nsecond line"), ("note", "বাংলা\nsecond line"))
         self.assertIsNone(capture_command("How do I set an alarm?"))
+        self.assertIsNone(capture_command("How do I set a 10s timer?"))
         self.assertIsNone(capture_command("set it again to blue"))
         self.assertIsNone(capture_command("set another 5 minutes"))
         self.assertEqual(capture_command("set again on 19 55"), (ALARM_FOLLOW_UP, "on 19 55"))
         for command, expected_kind, delay, label in (
             ("Start a timer for 1h 15m and 5s", "timer", 4505, "Timer"),
+            ("set a 10s timer", "timer", 10, "Timer"),
+            ("make a 10s timer", "timer", 10, "Timer"),
+            ("Could you make a 10-second timer named Tea?", "timer", 10, "Tea?"),
+            ("Make a timer for 10 seconds", "timer", 10, "Timer"),
             ("Remind me in 12 minutes to check the oven", "reminder", 720, "check the oven"),
             ("Remind me to revise in 20 minutes", "reminder", 1200, "revise"),
             ("Set an alarm at 7 AM", "alarm", 46800, "Alarm"),
@@ -179,7 +184,7 @@ class OrganizerTests(unittest.TestCase):
             store.begin("Set a timer for 5 minutes", ORGANIZER_PROVIDER, "chat", chat_id=chat)
             self.assertFalse(store.has_alarm_context(chat))
 
-    def test_chat_alarm_appears_in_rat_and_uses_a_local_worker(self):
+    def test_chat_alerts_appear_in_rat_and_use_a_local_worker(self):
         from step_desklet.win11.request_process import run_request_worker
 
         now = datetime(2026, 12, 2, 18).timestamp()
@@ -196,6 +201,7 @@ class OrganizerTests(unittest.TestCase):
                 ("set again on 19 55", False, 0),
                 ("set a alarm on today 19:31", False, 1),
                 ("set again on 19 55", True, 2),
+                ("make a 10s timer", False, 3),
             ):
                 with self.subTest(prompt=prompt, context=context):
                     payload = json.dumps({"operation": "organizer", "prompt": prompt, "alarm_context": context}) + "\n"
@@ -205,7 +211,7 @@ class OrganizerTests(unittest.TestCase):
                     messages = dict(json.loads(line) for line in output.getvalue().splitlines())
                     self.assertIn("RAT", messages["response"])
                     self.assertEqual(register.call_count, count)
-            alarms = OrganizerStore().reminders()
-            self.assertEqual([(alarm.kind, alarm.label, alarm.due) for alarm in alarms], [
-                ("Alarm", "Alarm", now + 5460), ("Alarm", "Alarm", now + 6900),
+            alerts = OrganizerStore().reminders()
+            self.assertEqual([(alert.kind, alert.label, alert.due) for alert in alerts], [
+                ("Timer", "Timer", now + 10), ("Alarm", "Alarm", now + 5460), ("Alarm", "Alarm", now + 6900),
             ])

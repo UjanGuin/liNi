@@ -132,7 +132,7 @@ TRANSCRIPT_STYLE = """
     .live-turn { display: flow-root; min-height: calc(100vh - 40px); }
     .thinking { color: #cfcede; margin: 14px 0 24px; }
     .thinking-inline { white-space: nowrap; }
-    .thinking-dots { display: inline-flex; gap: 2px; vertical-align: .08em; }
+    .thinking-dots { display: inline-flex; gap: 2px; margin-inline-start: 5px; vertical-align: .08em; }
     .thinking-dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--accent-0);
         animation: thinking-pulse 1.15s ease-in-out infinite; }
     .thinking-dots i:nth-child(2) { background: var(--accent-1); animation-delay: -.18s; }

@@ -19,10 +19,11 @@ MAX_DELAY = 365 * 24 * 60 * 60
 LATE_WINDOW = 24 * 60 * 60
 
 _NOTE = re.compile(r"(?:/note\b|note\s*:|(?:take|save|add)\s+(?:a\s+)?note\b)\s*:?\s*(.*)", re.I | re.S)
+_TIMER_ACTION = r"(?:set|start|create|make)\s+(?:(?:a|the)\s+)?"
 _REMINDER = re.compile(
     r"(?:(?P<reminder>/remind\b|remind\s+me\b|(?:set|add|create)\s+(?:a\s+)?reminder\b)"
     r"|(?P<alarm>/alarm\b|(?:set|add|create|make)\s+(?:(?:an?|the)\s+)?alar(?:a)?m\b)"
-    r"|(?P<timer>/timer\b|(?:set|start|create)\s+(?:a\s+)?timer\b))\s*:?[ \t]*(?P<detail>.*)",
+    rf"|(?P<timer>/timer\b|{_TIMER_ACTION}timer\b))\s*:?[ \t]*(?P<detail>.*)",
     re.I | re.S,
 )
 _COMMAND_PREFIX = re.compile(r"^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?", re.I)
@@ -37,9 +38,13 @@ _HELP = re.compile(r"(?:run|use)\s+(?:skill\s+)?reminder[.!]?", re.I)
 _LABEL = re.compile(r"\s+(?:to|called|named)\s+", re.I)
 _LEADING_LABEL = re.compile(r"to\s+(.+?)\s+(in\s+\d.*|(?:at|today|tomorrow)\s+\d.*|tomorrow\s+at\s+\d.*)", re.I)
 _DURATION_PART = re.compile(
-    r"(\d{1,6})\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", re.I,
+    r"(\d{1,6})(?:\s+|-)?(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b", re.I,
 )
 _DURATION_JOIN = re.compile(r"(?:\s|,)*(?:\band\b\s*)?", re.I)
+_TIMER_WITH_DURATION = re.compile(
+    rf"{_TIMER_ACTION}(?P<duration>{_DURATION_PART.pattern}(?:{_DURATION_JOIN.pattern}{_DURATION_PART.pattern})*)"
+    rf"\s+timer\b(?P<suffix>(?:{_LABEL.pattern}.*|[.!?])?)", re.I | re.S,
+)
 _CLOCK_DAY = r"today|tomorrow|\d{4}-\d{2}-\d{2}"
 _CLOCK = re.compile(
     rf"(?:(?:on\s+)?(?P<day>{_CLOCK_DAY})\s+)?(?:(?:at|on)\s+)?"
@@ -68,6 +73,8 @@ def capture_command(prompt: str):
     if match := _REMINDER.fullmatch(text):
         kind = next(kind for kind in ("reminder", "alarm", "timer") if match[kind])
         return kind, match["detail"].strip()
+    if match := _TIMER_WITH_DURATION.fullmatch(text):
+        return "timer", match["duration"] + match["suffix"]
     if match := _ALARM_REPEAT.fullmatch(text):
         return ALARM_FOLLOW_UP, match["detail"]
     if _LIST.fullmatch(text):
